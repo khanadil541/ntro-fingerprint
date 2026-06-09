@@ -64,8 +64,11 @@ COOKIE_KEY = "ntrx_visitor_id"
 ETAG_KEY   = "ntrx_etag_id"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 10   # 10 years
 SIMILARITY_THRESHOLD = 0.72   # 72% match — raised because TLS signals add weight
-# Signals unlikely to change between sessions — used for fast indexed lookup
-STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas"}
+# Signals unlikely to change between sessions — used for fast indexed lookup.
+# screen: device model fingerprint (390×844×3 = iPhone 14, unique per model).
+# math:   CPU arithmetic precision — same CPU → same float results.
+# wgs:    GPU shader precision via GLSL sin/cos/tan — same GPU+driver → same pixel.
+STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas", "screen", "math", "wgs"}
 
 # CGNAT: RFC 6598 shared address space used by all mobile carriers (Jio, Airtel, Verizon…)
 # If >N distinct visitors arrive from the same IP within an hour, it's CGNAT or corporate NAT.
@@ -196,17 +199,28 @@ def extract_net_signals() -> str:
 
     return "||".join(p for p in parts if not p.endswith("="))
 
+_NA_SUFFIXES = ("_na", "_err", "_timeout")
+
+def _is_unavailable(v: str) -> bool:
+    """True if the signal value indicates the API was unavailable in this browser."""
+    return any(v.lower().endswith(s) for s in _NA_SUFFIXES)
+
 def stable_hash_from_raw(fp_raw: str) -> str | None:
     """
     Hash computed from only the hardware-stable signals (webgl, audio, hw, fonts, canvas).
     Used as an indexed fast-lookup key — avoids full-collection scans for returning visitors.
+
+    Signals with _na / _err / _timeout values are excluded: an in-app browser that can't
+    run OfflineAudioContext produces audio_na, which must not corrupt the stable_hash and
+    cause a miss when the same user visits in Safari where audio is available.
     """
     parts = {}
     for chunk in fp_raw.split("||"):
         if "=" in chunk:
             k, _, v = chunk.partition("=")
             parts[k.strip()] = v.strip()
-    stable = {k: v for k, v in parts.items() if k in STABLE_KEYS}
+    stable = {k: v for k, v in parts.items()
+              if k in STABLE_KEYS and not _is_unavailable(v)}
     if not stable:
         return None
     raw = "||".join(f"{k}={stable[k]}" for k in sorted(stable))
@@ -301,18 +315,21 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
 
     # Weight stable hardware/OS signals higher than soft browser signals
     weights = {
-        "webgl":   3.0,   # GPU renderer — most stable hardware signal
+        "webgl":   3.0,   # GPU renderer + extension list — most stable hardware signal
         "audio":   2.5,   # DSP hardware differences
         "hw":      2.0,   # CPU cores, device memory
         "tls":     2.5,   # OS TLS stack (tls_proto, tls_cipher)
         "tcp":     2.0,   # OS TCP stack via p0f (tcp_os)
+        "webgl2":  1.5,   # WebGL2 shader precision format — GPU driver level
         "fonts":   1.5,   # Installed font list
         "screen":  1.5,   # Resolution + DPR
+        "kbd":     1.0,   # Keyboard layout map — OS language pack
         "tz":      1.0,   # Timezone
         "canvas":  1.0,   # GPU rendering (can change with driver update)
         "accept":  0.4,   # Accept-Language / Accept-Encoding
         "css":     0.5,
         "nav":     0.5,
+        "conn":    0.2,   # Connection type (wifi/cellular) — network-dependent, soft signal
         "http2":   0.3,
     }
 
@@ -321,37 +338,52 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
 
     all_keys = set(a.keys()) | set(b.keys())
     for k in all_keys:
+        va, vb = a.get(k, ""), b.get(k, "")
+        # Skip signals unavailable in one environment (in-app browser API gaps).
+        # Treating "speech_na" vs a real voice list as a mismatch would penalise
+        # cross-silo matches (IG browser → Safari) for a capability difference,
+        # not a device difference.
+        if _is_unavailable(va) or _is_unavailable(vb):
+            continue
         w = next((v for prefix, v in weights.items() if k.startswith(prefix)), 0.5)
         total_weight += w
-        if a.get(k) and b.get(k) and a[k] == b[k]:
+        if va and vb and va == vb:
             matched_weight += w
 
     return matched_weight / total_weight if total_weight else 0.0
 
 def find_by_fingerprint(fp_hash: str, fp_raw: str) -> str | None:
-    """Exact hash → stable_hash (indexed) → fuzzy scan fallback."""
+    """Exact hash → stable_hash+webgl (indexed) → fuzzy scan fallback."""
     col = get_db().visitors
+
+    # Extract webgl renderer once — reused in step 2 and step 3.
+    webgl_val = next(
+        (chunk.partition("=")[2] for chunk in fp_raw.split("||") if chunk.startswith("webgl=")),
+        None,
+    )
 
     # 1. Exact hash — same device, nothing changed
     doc = col.find_one({"fp_hash": fp_hash}, {"_id": 1})
     if doc:
         return doc["_id"]
 
-    # 2. Stable-hash lookup — fast indexed query on webgl+audio+hw+fonts+canvas.
-    #    Catches the common case: browser updated (UA/canvas changed) but GPU/audio same.
+    # 2. Stable-hash + webgl exact match.
+    #    stable_hash covers: webgl, audio, hw, fonts, canvas, screen, math, wgs.
+    #    Adding webgl_renderer as a second filter guards against two same-model devices
+    #    (identical hardware config → identical stable_hash) being conflated — their
+    #    webgl renderer string must also match exactly before we skip fp_similarity.
     s_hash = stable_hash_from_raw(fp_raw)
     if s_hash:
-        doc = col.find_one({"stable_hash": s_hash}, {"_id": 1})
+        query: dict = {"stable_hash": s_hash}
+        if webgl_val:
+            query["webgl_renderer"] = webgl_val
+        doc = col.find_one(query, {"_id": 1})
         if doc:
-            log.info("Stable-hash match id=%s", doc["_id"])
+            log.info("Stable-hash+webgl match id=%s", doc["_id"])
             return doc["_id"]
 
     # 3. Fuzzy scan — last resort for partial signal changes (font install, resolution change).
-    #    Scanned against ALL documents sharing the same WebGL renderer to avoid full-collection scan.
-    webgl_val = next(
-        (chunk.partition("=")[2] for chunk in fp_raw.split("||") if chunk.startswith("webgl=")),
-        None,
-    )
+    #    Scoped to same WebGL renderer to avoid a full-collection scan.
     query = {"webgl_renderer": webgl_val} if webgl_val else {}
     best_score, best_id = 0.0, None
     for d in col.find(query, {"_id": 1, "fp_raw": 1}, limit=2000):

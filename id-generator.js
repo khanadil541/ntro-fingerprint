@@ -255,7 +255,7 @@
     } catch (_) { return "canvas_na"; }
   }
 
-  /* WebGL — GPU renderer, most stable cross-session signal */
+  /* WebGL — GPU renderer + supported extension list */
   function webglFp() {
     try {
       var c  = document.createElement("canvas");
@@ -264,7 +264,10 @@
       var d  = gl.getExtension("WEBGL_debug_renderer_info");
       var vendor   = d ? gl.getParameter(d.UNMASKED_VENDOR_WEBGL)   : gl.getParameter(gl.VENDOR);
       var renderer = d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-      return vendor + "~~" + renderer;
+      // Extension list changes with GPU driver updates — distinguishes same-model phones
+      // on different OS patch levels (e.g. iPhone 14 on iOS 17.4 vs 17.6).
+      var exts = (gl.getSupportedExtensions() || []).sort().join(",");
+      return vendor + "~~" + renderer + "~~" + exts;
     } catch (_) { return "webgl_na"; }
   }
 
@@ -396,6 +399,55 @@
     } catch (_) { return "wgs_err"; }
   }
 
+  /* WebGL2 shader precision format — GPU driver version differences at float/int precision */
+  function webgl2Fp() {
+    try {
+      var c   = document.createElement("canvas");
+      var gl2 = c.getContext("webgl2");
+      if (!gl2) return "webgl2_na";
+      var vhf = gl2.getShaderPrecisionFormat(gl2.VERTEX_SHADER,   gl2.HIGH_FLOAT);
+      var fhf = gl2.getShaderPrecisionFormat(gl2.FRAGMENT_SHADER, gl2.HIGH_FLOAT);
+      var vhi = gl2.getShaderPrecisionFormat(gl2.VERTEX_SHADER,   gl2.HIGH_INT);
+      return [
+        vhf ? vhf.precision + "," + vhf.rangeMin + "," + vhf.rangeMax : "x",
+        fhf ? fhf.precision + "," + fhf.rangeMin + "," + fhf.rangeMax : "x",
+        vhi ? vhi.precision + "," + vhi.rangeMin + "," + vhi.rangeMax : "x",
+      ].join("|");
+    } catch (_) { return "webgl2_na"; }
+  }
+
+  /* Connection type — broad category only (wifi/cellular/ethernet/none).
+   * Deliberately excludes downlink/rtt/effectiveType which are speed signals
+   * that change per location and were previously removed for stability reasons. */
+  function connTypeFp() {
+    try {
+      var c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      return (c && c.type) ? c.type : "conn_na";
+    } catch (_) { return "conn_na"; }
+  }
+
+  /* Keyboard layout map — differs per OS language pack / region setting */
+  function keyboardFp(cb) {
+    try {
+      if (!navigator.keyboard || !navigator.keyboard.getLayoutMap) return cb("kbd_na");
+      var fired = false;
+      var t = setTimeout(function () {
+        if (!fired) { fired = true; cb("kbd_timeout"); }
+      }, 1000);
+      navigator.keyboard.getLayoutMap()
+        .then(function (map) {
+          if (fired) return; fired = true; clearTimeout(t);
+          var keys = [];
+          map.forEach(function (val, key) { keys.push(key + ":" + val); });
+          cb(keys.sort().join(",") || "kbd_empty");
+        })
+        .catch(function () {
+          if (fired) return; fired = true; clearTimeout(t);
+          cb("kbd_err");
+        });
+    } catch (_) { cb("kbd_na"); }
+  }
+
   /* Speech synthesis voices — list differs per OS version and installed language packs */
   function speechFp(cb) {
     try {
@@ -441,18 +493,24 @@
                   } catch (_) { return ""; }
                 })(),
       webgl:   webglFp(),
+      webgl2:  webgl2Fp(),
       canvas:  canvasFp(),
       fonts:   fontFp(),
       math:    mathFp(),
       wgs:     webglShaderFp(),
+      conn:    connTypeFp(),
     };
 
-    // Browser-specific extras
-    if (isSafari || isIOS) signals.apple  = appleFp();
-    if (isFirefox)         signals.ffx    = firefoxFp();
+    // Browser-specific extras.
+    // isInApp covers Instagram/FB/Twitter on Android WebView — appleFp()
+    // still captures useful cross-browser-stable info: screen dimensions+DPR
+    // (unique per device model), matchMedia preferences, and where available
+    // ApplePaySession/GestureEvent (Apple-only, returns "0" on Android).
+    if (isSafari || isIOS || isInApp) signals.apple = appleFp();
+    if (isFirefox)                    signals.ffx   = firefoxFp();
 
-    // audio and speech are both async — wait for both before finishing
-    var pending = 2;
+    // audio, speech, and keyboard are all async — wait for all three before finishing
+    var pending = 3;
     var done = function () {
       if (--pending !== 0) return;
 
@@ -472,6 +530,7 @@
 
     audioFp(function (audio) { signals.audio = audio; done(); });
     speechFp(function (speech) { signals.speech = speech; done(); });
+    keyboardFp(function (kbd) { signals.kbd = kbd; done(); });
   }
 
   /* POST to /api/identify — server does fuzzy matching */
