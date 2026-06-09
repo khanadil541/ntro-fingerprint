@@ -32,6 +32,8 @@ from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from werkzeug.middleware.proxy_fix import ProxyFix
+import threading
+import weakref
 from pymongo import MongoClient, DESCENDING
 from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 
@@ -101,6 +103,20 @@ limiter = Limiter(
 
 # ─── Database ──────────────────────────────────────────────────────────────────
 _mongo_client = None
+
+# Per-fingerprint lock: prevents concurrent threads from creating duplicate visitor
+# records for the same new device (race condition when 20 identical requests arrive).
+# WeakValueDictionary lets the lock object be GC'd once no thread holds it.
+_fp_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_fp_locks_mutex = threading.Lock()
+
+def _fp_lock(fp_hash: str) -> threading.Lock:
+    with _fp_locks_mutex:
+        lock = _fp_locks.get(fp_hash)
+        if lock is None:
+            lock = threading.Lock()
+            _fp_locks[fp_hash] = lock
+        return lock
 
 def get_db():
     global _mongo_client
@@ -211,6 +227,30 @@ _NA_SUFFIXES = ("_na", "_err", "_timeout")
 def _is_unavailable(v: str) -> bool:
     """True if the signal value indicates the API was unavailable in this browser."""
     return any(v.lower().endswith(s) for s in _NA_SUFFIXES)
+
+def _merge_fp_raw(stored: str, incoming: str) -> str:
+    """
+    Merge two fp_raw strings, never overwriting a real signal with an unavailable one.
+    This prevents an in-app browser visit (audio_na, speech_na) from corrupting a
+    stored fp_raw that already has the real values from a Safari/Chrome visit.
+    """
+    def parse(r: str) -> dict:
+        out: dict = {}
+        for chunk in r.split("||"):
+            if "=" in chunk:
+                k, _, v = chunk.partition("=")
+                out[k.strip()] = v.strip()
+        return out
+    s, n = parse(stored), parse(incoming)
+    merged = dict(n)  # start with incoming
+    for k, sv in s.items():
+        if k in merged:
+            # keep stored value if incoming is _na but stored is not
+            if _is_unavailable(merged[k]) and not _is_unavailable(sv):
+                merged[k] = sv
+        else:
+            merged[k] = sv  # key only in stored; keep it
+    return "||".join(f"{k}={v}" for k, v in sorted(merged.items()))
 
 def stable_hash_from_raw(fp_raw: str) -> str | None:
     """
@@ -325,22 +365,24 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     # "webgl2" must precede "webgl" or "webgl2".startswith("webgl") would
     # match the wrong entry and give webgl2 a weight of 3.0 instead of 1.5.
     weights = {
-        "webgl2":  1.5,   # WebGL2 shader precision format — GPU driver level (before "webgl"!)
-        "webgl":   3.0,   # GPU renderer + extension list — most stable hardware signal
-        "audio":   2.5,   # DSP hardware differences
-        "hw":      2.0,   # CPU cores, device memory
-        "tls":     2.5,   # OS TLS stack (tls_proto, tls_cipher)
-        "tcp":     2.0,   # OS TCP stack via p0f (tcp_os)
-        "fonts":   1.5,   # Installed font list
-        "screen":  1.5,   # Resolution + DPR
-        "kbd":     1.0,   # Keyboard layout map — OS language pack
-        "tz":      1.0,   # Timezone
-        "canvas":  1.0,   # GPU rendering (can change with driver update)
-        "accept":  0.4,   # Accept-Language / Accept-Encoding
-        "css":     0.5,
-        "nav":     0.5,
-        "conn":    0.2,   # Connection type (wifi/cellular) — network-dependent, soft signal
-        "http2":   0.3,
+        "webgl2":     1.5,   # WebGL2 shader precision — GPU driver level (before "webgl"!)
+        "webgl":      3.0,   # GPU renderer + extension list — most stable hardware signal
+        "audio":      2.5,   # DSP hardware differences
+        "hw":         2.0,   # CPU cores, device memory
+        "tls":        2.5,   # OS TLS stack (tls_proto, tls_cipher)
+        "tcp":        2.0,   # OS TCP stack via p0f (tcp_os)
+        "fonts":      1.5,   # Installed font list
+        "screen":     1.5,   # Resolution + DPR
+        "kbd":        1.0,   # Keyboard layout map — OS language pack
+        "tz":         1.0,   # Timezone
+        "canvas":     1.0,   # GPU rendering (can change with driver update)
+        "accept_enc": 0.0,   # infrastructure: same for every modern browser (before "accept"!)
+        "accept":     0.4,   # Accept-Language — reflects user locale
+        "shared_ip":  0.0,   # infrastructure: IP-sharing flag, not a device property
+        "css":        0.5,
+        "nav":        0.5,
+        "conn":       0.2,   # Connection type (wifi/cellular) — soft signal
+        "http2":      0.3,
     }
 
     total_weight = 0.0
@@ -349,16 +391,22 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     all_keys = set(a.keys()) | set(b.keys())
     for k in all_keys:
         va, vb = a.get(k, ""), b.get(k, "")
-        # Skip signals unavailable in one environment (in-app browser API gaps).
-        # Treating "speech_na" vs a real voice list as a mismatch would penalise
-        # cross-silo matches (IG browser → Safari) for a capability difference,
-        # not a device difference.
-        if _is_unavailable(va) or _is_unavailable(vb):
-            continue
+        va_na, vb_na = _is_unavailable(va), _is_unavailable(vb)
         w = next((v for prefix, v in weights.items() if k.startswith(prefix)), 0.5)
-        total_weight += w
-        if va and vb and va == vb:
-            matched_weight += w
+        if va_na and vb_na:
+            # Both sides unavailable (e.g. both in Lockdown Mode → audio_na).
+            # Sharing the same API gap isn't evidence of being the same device.
+            # Count in total but not matched — prevents denominator shrinkage
+            # that would inflate similarity for two distinct locked-down devices.
+            total_weight += w
+        elif va_na or vb_na:
+            # One side unavailable: different environments (IG browser vs Safari).
+            # Skipping entirely avoids penalising cross-silo same-device matches.
+            pass
+        else:
+            total_weight += w
+            if va and vb and va == vb:
+                matched_weight += w
 
     return matched_weight / total_weight if total_weight else 0.0
 
@@ -413,6 +461,22 @@ def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None,
     now = int(time.time())
     ua  = request.headers.get("User-Agent", "")
     ip  = request.remote_addr or ""
+
+    # Merge incoming fp_raw with any stored fp_raw so a visit from an in-app browser
+    # (audio_na, speech_na) never overwrites real signal values from a previous visit.
+    # Only read the existing record when the incoming fp_raw actually has unavailable
+    # signals — avoids an extra DB round-trip for the common (full-signal) case.
+    incoming_has_na = any(
+        _is_unavailable(chunk.partition("=")[2])
+        for chunk in fp_raw.split("||")
+        if "=" in chunk and chunk.partition("=")[2]
+    )
+    if incoming_has_na:
+        existing = get_db().visitors.find_one({"_id": visitor_id}, {"fp_raw": 1})
+        if existing and existing.get("fp_raw"):
+            fp_raw = _merge_fp_raw(existing["fp_raw"], fp_raw)
+            fp_hash = hashlib.sha256(fp_raw.encode()).hexdigest()
+
     s_hash = stable_hash_from_raw(fp_raw)
     webgl_val = next(
         (chunk.partition("=")[2] for chunk in fp_raw.split("||") if chunk.startswith("webgl=")),
@@ -617,19 +681,23 @@ def identify():
     if shared:
         log.info("Shared IP detected (CGNAT/NAT): %s — TCP fingerprint skipped", client_ip)
 
-    # Priority: existing cookie > fingerprint match > new ID
+    # Priority: existing cookie > fingerprint match > new ID.
+    # Hold a per-fingerprint lock during the find→create window so concurrent
+    # requests for the same brand-new device don't each create a separate record.
     visitor_id = get_id_from_cookie()
 
     if not visitor_id:
-        visitor_id = find_by_fingerprint(fp_hash, fp_raw)
-
-    if not visitor_id:
-        visitor_id = new_id()
-        log.info("New visitor created: %s", visitor_id)
+        with _fp_lock(fp_hash):
+            visitor_id = find_by_fingerprint(fp_hash, fp_raw)
+            if not visitor_id:
+                visitor_id = new_id()
+                log.info("New visitor created: %s", visitor_id)
+            else:
+                log.info("Returning visitor: %s", visitor_id)
+            upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
     else:
-        log.info("Returning visitor: %s", visitor_id)
-
-    upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
+        log.info("Returning visitor (cookie): %s", visitor_id)
+        upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
 
     resp = make_response(jsonify({"id": visitor_id, "status": "ok"}))
     resp.headers["X-Ntrx-Id"] = visitor_id

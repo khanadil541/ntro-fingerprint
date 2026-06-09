@@ -44,22 +44,26 @@ _STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas", "screen", "math", "wg
 _SIM_WEIGHTS = {
     # More-specific prefixes BEFORE less-specific ones: "webgl2" must come
     # before "webgl" or it matches the "webgl" prefix and gets weight 3.0.
-    "webgl2":  1.5,
-    "webgl":   3.0,
-    "audio":   2.5,
-    "hw":      2.0,
-    "tls":     2.5,
-    "tcp":     2.0,
-    "fonts":   1.5,
-    "screen":  1.5,
-    "kbd":     1.0,
-    "tz":      1.0,
-    "canvas":  1.0,
-    "accept":  0.4,
-    "css":     0.5,
-    "nav":     0.5,
-    "conn":    0.2,
-    "http2":   0.3,
+    # Infrastructure signals (same for every device on a shared IP/network) get
+    # 0.0 — they cannot distinguish devices and would inflate same-model scores.
+    "webgl2":     1.5,
+    "webgl":      3.0,
+    "audio":      2.5,
+    "hw":         2.0,
+    "tls":        2.5,
+    "tcp":        2.0,
+    "fonts":      1.5,
+    "screen":     1.5,
+    "kbd":        1.0,
+    "tz":         1.0,
+    "canvas":     1.0,
+    "accept_enc": 0.0,   # infrastructure: same for every modern browser (before "accept"!)
+    "accept":     0.4,   # Accept-Language — reflects user locale
+    "shared_ip":  0.0,   # infrastructure: IP-sharing flag, not a device property
+    "css":        0.5,
+    "nav":        0.5,
+    "conn":       0.2,
+    "http2":      0.3,
 }
 
 
@@ -94,12 +98,16 @@ def fp_similarity(raw_a: str, raw_b: str) -> float:
     total = matched = 0.0
     for k in set(a) | set(b):
         va, vb = a.get(k, ""), b.get(k, "")
-        if _is_unavailable(va) or _is_unavailable(vb):
-            continue
+        va_na, vb_na = _is_unavailable(va), _is_unavailable(vb)
         w = next((wv for pfx, wv in _SIM_WEIGHTS.items() if k.startswith(pfx)), 0.5)
-        total += w
-        if va and vb and va == vb:
-            matched += w
+        if va_na and vb_na:
+            total += w  # both unavailable: in total but not matched
+        elif va_na or vb_na:
+            pass  # one unavailable: skip (different environment)
+        else:
+            total += w
+            if va and vb and va == vb:
+                matched += w
     return matched / total if total else 0.0
 
 # ─── Realistic device profiles ──────────────────────────────────────────────────
@@ -284,6 +292,7 @@ def make_fp_raw(
     speech_override: Optional[str] = None,
     fonts_override:  Optional[str] = None,
     kbd_override:    Optional[str] = None,
+    audio_override:  Optional[str] = None,
 ) -> str:
     """
     Produces the fp_raw string that id-generator.js would POST to /api/identify.
@@ -300,7 +309,7 @@ def make_fp_raw(
     webgl  = f"{model['gpu_vendor']}~~{model['gpu_renderer']}~~{model['gpu_exts']}"
 
     signals = {
-        "audio":  _make_audio(device_seed),
+        "audio":  audio_override if audio_override is not None else _make_audio(device_seed),
         "canvas": _make_canvas(device_seed),
         "conn":   conn,
         "css":    f"dark|{model['css_pointer']}",
@@ -346,10 +355,13 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
     galaxy  = _MODELS["galaxy_s22"]
     macbook = _MODELS["macbook_m1"]
 
-    # ── 1. Exact same fp → similarity 1.0
+    # ── 1. Exact same fp → very high similarity (step 1 catches via fp_hash;
+    #       fp_similarity is never called for exact matches in production).
+    #       kbd_na is both-na → contributes to total but not matched → <1.0.
     raw_a = make_fp_raw(iphone, "u_exact")
-    ok("Exact same fingerprint → similarity = 1.0",
-       fp_similarity(raw_a, raw_a) == 1.0)
+    score = fp_similarity(raw_a, raw_a)
+    ok(f"Exact same fingerprint → similarity ≥ 0.90  (got {score:.3f})",
+       score >= 0.90)
 
     # ── 2. Same device, one font added (browser update) → high similarity
     raw_b = make_fp_raw(iphone, "u_exact", fonts_override=iphone["fonts"] + ",Comic Sans MS")
@@ -406,7 +418,48 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
     ok(f"kbd_na vs real layout → similarity > 0.90  (got {score:.3f})", score > 0.90,
        "kbd_na should be skipped, not penalised")
 
-    # ── 9. Cross-model similarity matrix — sample N random cross-model pairs
+    # ── 9. Two iPhones, both in Lockdown Mode (audio_na) → must NOT merge
+    #       Without the both-na fix the denominator shrinks and similarity
+    #       would reach 0.93, falsely merging two distinct devices.
+    raw_lock_a = make_fp_raw(iphone, "u_lockdown_a", audio_override="audio_na")
+    raw_lock_b = make_fp_raw(iphone, "u_lockdown_b", audio_override="audio_na")
+    score = fp_similarity(raw_lock_a, raw_lock_b)
+    ok(f"Two iPhones both Lockdown (audio_na) → similarity < 0.80  (got {score:.3f})",
+       score < 0.80,
+       "both-na fix must prevent denominator shrinkage from inflating score")
+
+    # ── 10. Two iPhones, both in locked-down WebView (audio_na + speech_na)
+    raw_wv_a = make_fp_raw(iphone, "u_webview_a", audio_override="audio_na",
+                           speech_override="speech_na")
+    raw_wv_b = make_fp_raw(iphone, "u_webview_b", audio_override="audio_na",
+                           speech_override="speech_na")
+    score = fp_similarity(raw_wv_a, raw_wv_b)
+    ok(f"Two iPhones both WebView (audio_na+speech_na) → similarity < 0.80  (got {score:.3f})",
+       score < 0.80,
+       "both-na for multiple signals must not inflate similarity")
+
+    # ── 11. Same device, same audio_na on both visits → step 1 (fp_hash) catches it.
+    #        fp_similarity is intentionally not called for exact fp_hash matches.
+    #        With the both-na fix, fp_similarity alone scores < 0.80 (audio_na + kbd_na
+    #        both reduce denominator); that's fine because production always uses
+    #        fp_hash → stable_hash → fp_similarity in that order.
+    raw_same_lock = make_fp_raw(iphone, "u_lockdown_same", audio_override="audio_na")
+    h1 = make_fp_hash(raw_same_lock)
+    h2 = make_fp_hash(raw_same_lock)
+    ok("Same device visiting twice with audio_na → fp_hash matches (step 1)",
+       h1 == h2,
+       "exact fp_hash match is the fast-path for returning Lockdown Mode visitors")
+
+    # ── 12. Same device: first visit audio_na, second visit real audio
+    #        (e.g. user moves from WebView to full browser)
+    raw_webview  = make_fp_raw(iphone, "u_cross_silo", audio_override="audio_na")
+    raw_fullbrow = make_fp_raw(iphone, "u_cross_silo")   # same seed → same canvas/hw
+    score = fp_similarity(raw_webview, raw_fullbrow)
+    ok(f"Same device: audio_na → real audio → similarity > 0.85  (got {score:.3f})",
+       score > 0.85,
+       "one-na (not both-na) must still be skipped to allow cross-silo match")
+
+    # ── 13. Cross-model similarity matrix — sample N random cross-model pairs
     #       and verify none exceed THRESHOLD (false-positive collision rate)
     print(f"\n  Generating {n_users:,} device fingerprints…")
     t0 = time.perf_counter()
@@ -437,7 +490,7 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
        fp_false_positives == 0,
        f"{fp_false_positives} false positives")
 
-    # ── 10. stable_hash cross-model collision rate
+    # ── 14. stable_hash cross-model collision rate
     print(f"\n  Computing stable_hash for all {n_users:,} devices…")
     t0 = time.perf_counter()
     seen: Dict[str, int] = {}         # stable_hash → first device index
@@ -465,7 +518,7 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
     print(f"  (Same-model hash sharing: {same_model_collisions:,} — expected, different instances"
           f" share renderer but differ in audio/canvas via compound query)")
 
-    # ── 11. Similarity distribution — verify the threshold creates a clean gap
+    # ── 15. Similarity distribution — verify the threshold creates a clean gap
     #
     # Three clusters to validate (THRESHOLD = 0.80):
     #   A. Same user, slight variation (font added)      → ~0.91  ABOVE threshold ✓
@@ -587,7 +640,14 @@ async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) ->
     connector = _aio.TCPConnector(limit=concurrency)
     timeout   = _aio.ClientTimeout(total=15)
 
-    async with _aio.ClientSession(connector=connector, timeout=timeout) as session:
+    # DummyCookieJar discards all Set-Cookie responses and never sends Cookie
+    # headers. Without this, aiohttp's default cookie jar stores the
+    # ntrx_visitor_id cookie from the first response and sends it on every
+    # subsequent request — making the server return the same ID for all 5000
+    # simulated users (they all look like the same returning visitor).
+    jar = _aio.DummyCookieJar()
+    async with _aio.ClientSession(connector=connector, timeout=timeout,
+                                   cookie_jar=jar) as session:
 
         # ── Health
         try:
@@ -691,10 +751,34 @@ async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) ->
         else:
             ok("20 concurrent → got IDs", False, "no IDs returned")
 
-        # ─── Test 7: Uniqueness + load — N devices across all model types ─────────
+        # ─── Test 7: Lockdown Mode — two iPhones, both audio_na → distinct IDs ────
+        print("\n  \033[1m[7] Lockdown Mode disambiguation\033[0m  two iPhones both audio_na →")
+        raw_lock_a = make_fp_raw(_MODELS["iphone14"], f"lockdown_a_{seed}", audio_override="audio_na")
+        raw_lock_b = make_fp_raw(_MODELS["iphone14"], f"lockdown_b_{seed}", audio_override="audio_na")
+        r_la = await _identify(session, url, raw_lock_a)
+        await asyncio.sleep(0.05)
+        r_lb = await _identify(session, url, raw_lock_b)
+        ok("Two iPhones both Lockdown (audio_na) → distinct IDs",
+           r_la.get("id") and r_lb.get("id") and r_la["id"] != r_lb["id"],
+           f"a={r_la.get('id')}, b={r_lb.get('id')}")
+
+        # ─── Test 8: Locked-down WebView — audio_na + speech_na both devices ───────
+        print("\n  \033[1m[8] Locked-down WebView\033[0m  two iPhones both audio_na+speech_na →")
+        raw_wv_a = make_fp_raw(_MODELS["iphone14"], f"webview_a_{seed}",
+                               audio_override="audio_na", speech_override="speech_na")
+        raw_wv_b = make_fp_raw(_MODELS["iphone14"], f"webview_b_{seed}",
+                               audio_override="audio_na", speech_override="speech_na")
+        r_wa = await _identify(session, url, raw_wv_a)
+        await asyncio.sleep(0.05)
+        r_wb = await _identify(session, url, raw_wv_b)
+        ok("Two iPhones both WebView (audio_na+speech_na) → distinct IDs",
+           r_wa.get("id") and r_wb.get("id") and r_wa["id"] != r_wb["id"],
+           f"a={r_wa.get('id')}, b={r_wb.get('id')}")
+
+        # ─── Test 9: Uniqueness + load — N devices across all model types ─────────
         n_load = n_users
         batch_sz = min(concurrency, 100)
-        print(f"\n  \033[1m[7] Uniqueness / load\033[0m  {n_load:,} unique devices →")
+        print(f"\n  \033[1m[9] Uniqueness / load\033[0m  {n_load:,} unique devices →")
 
         load_raws = [
             make_fp_raw(_MODEL_LIST[i % _N_MODELS], f"load_{i}_{seed}")
@@ -762,6 +846,8 @@ def main() -> None:
     h.add_argument("--concurrency", type=int, default=50,
                    help="parallel HTTP connections (default: 50)")
     h.add_argument("--seed",        type=int, default=42)
+    h.add_argument("--drop-db",     action="store_true",
+                   help="drop the visitors collection before running (clears stale records)")
 
     args = p.parse_args()
     t0 = time.perf_counter()
@@ -769,6 +855,14 @@ def main() -> None:
     if args.mode == "unit":
         ok = run_unit_tests(args.users, args.seed)
     else:
+        if getattr(args, "drop_db", False):
+            try:
+                from pymongo import MongoClient
+                mc = MongoClient("mongodb://localhost:27017/", serverSelectionTimeoutMS=2000)
+                mc["nitro_idgen"]["visitors"].drop()
+                print("  Dropped nitro_idgen.visitors (--drop-db)")
+            except Exception as exc:
+                print(f"  Warning: could not drop collection: {exc}")
         ok = asyncio.run(run_http_tests(args.url, args.users, args.concurrency, args.seed))
 
     elapsed = time.perf_counter() - t0
