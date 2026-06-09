@@ -431,6 +431,70 @@ Identity falls back to: **ETag → fingerprint → localStorage**. Accuracy in I
 
 ---
 
+## CGNAT and Subnets — The Scale Problem
+
+This is the core networking insight behind the collision problem at millions of users.
+
+### Regular NAT (home / corporate)
+
+```
+Your device (192.168.1.5) ──→ Home router ──→ Public IP: 1.2.3.4
+                                               ↑ you + family share this IP
+
+Corporate office ──→ firewall/NAT ──→ Public IP: 5.6.7.8
+                                      ↑ 1,000 employees share this IP
+```
+
+### CGNAT — Carrier-Grade NAT (RFC 6598)
+
+Mobile carriers add a **second** NAT layer on top:
+
+```
+Your phone
+  └─→ Carrier internal: 100.64.x.x  (RFC 6598 reserved subnet)
+        └─→ Carrier CGNAT box
+              └─→ Public IP: 1.2.3.4
+                  ↑ YOU + 5,000 other Jio/Airtel/Verizon customers share this IP
+```
+
+The `100.64.0.0/10` subnet is specifically reserved for CGNAT by RFC 6598. Every major mobile carrier uses it internally. **You never see this IP from a public web server** — the carrier's CGNAT translates it to a real public IP before it reaches you. The only visible sign is that many different devices arrive from the same public IP.
+
+### Why this matters for fingerprinting
+
+| Problem | Cause | Impact |
+|---|---|---|
+| 5,000 mobile users share one public IP | CGNAT | Cannot use IP as any part of identity |
+| TCP MSS gets rewritten by NAT box | CGNAT rewrites TCP options for fragmentation | p0f gives wrong OS fingerprint for mobile users |
+| TTL decremented by extra routing hop | NAT adds a hop | p0f TTL-based detection less accurate |
+| 1,000 corporate employees, one IP | Regular NAT | Same collision risk without CGNAT |
+
+### How we handle it
+
+**Detection — shared IP heuristic:**  
+We can't directly see the RFC 6598 `100.64.x.x` address (the carrier hides it). Instead, we detect shared IPs by density: if ≥ 8 distinct visitor IDs have arrived from the same public IP within the last hour, it's almost certainly CGNAT (mobile carrier) or corporate NAT.
+
+```python
+is_shared_ip("1.2.3.4")
+  → queries MongoDB: count distinct _id WHERE ip="1.2.3.4" AND updated_at >= now-1h
+  → count >= 8 → shared = True
+```
+
+**Response — skip TCP fingerprint for shared IPs:**  
+When `shared=True`, we skip the p0f query entirely. The TCP fingerprint from a CGNAT connection is unreliable (carrier box may have rewritten it). We fall back to TLS + browser signals, which are unaffected — TLS operates at L5, above the NAT layer.
+
+```
+Non-CGNAT (home/office broadband):
+  Browser signals + TLS cipher + TCP OS fingerprint (p0f)  →  full signal stack
+
+CGNAT (mobile carrier detected):
+  Browser signals + TLS cipher                            →  TLS still gives OS info
+  (TCP fingerprint skipped — carrier may have corrupted it)
+```
+
+**The `shared_ip` flag is stored in MongoDB** so you can query which percentage of your traffic is behind CGNAT — a useful metric for knowing how much of your user base is on mobile.
+
+---
+
 ## What Is Done
 
 - [x] Multi-layer client identity (7 layers: redirect, storage, ETag, iframe, fingerprint, fallback)
@@ -447,6 +511,9 @@ Identity falls back to: **ETag → fingerprint → localStorage**. Accuracy in I
 - [x] Safari ITP bypass (server-set cookie + ETag)
 - [x] Instagram/in-app browser detection and adaptation
 - [x] One-shot deploy script with p0f, nginx, certbot, gunicorn
+- [x] CGNAT detection via shared-IP density heuristic (≥8 distinct visitors from same IP/hour)
+- [x] TCP fingerprint skipped for CGNAT/shared IPs — carrier boxes corrupt TCP headers
+- [x] `shared_ip` flag stored per visitor in MongoDB for traffic type analytics
 
 ---
 

@@ -54,6 +54,12 @@ SIMILARITY_THRESHOLD = 0.72   # 72% match — raised because TLS signals add wei
 # Signals unlikely to change between sessions — used for fast indexed lookup
 STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas"}
 
+# CGNAT: RFC 6598 shared address space used by all mobile carriers (Jio, Airtel, Verizon…)
+# If >N distinct visitors arrive from the same IP within an hour, it's CGNAT or corporate NAT.
+# TCP fingerprints are unreliable through CGNAT (carrier boxes rewrite MSS, alter TTL).
+_CGNAT_RANGE         = ipaddress.IPv4Network('100.64.0.0/10')
+SHARED_IP_THRESHOLD  = 8    # distinct visitor IDs from same IP in 1 hour → flag as shared
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
@@ -78,6 +84,7 @@ def init_db():
     col.create_index("stable_hash")      # fast lookup by stable hardware signals
     col.create_index("webgl_renderer")   # scopes fuzzy scan to same GPU — avoids full-collection scan
     col.create_index("etag")
+    col.create_index("ip")               # needed for CGNAT shared-IP count query
     col.create_index([("updated_at", DESCENDING)])
     log.info("MongoDB initialised: %s / %s", MONGO_URI, MONGO_DB)
 
@@ -86,6 +93,45 @@ init_db()
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 def new_id() -> str:
     return PREFIX + uuid.uuid4().hex + uuid.uuid4().hex[:16]   # ntrx_ + 48 hex chars
+
+def is_cgnat_ip(ip_str: str) -> bool:
+    """
+    True if the IP itself is in the RFC 6598 CGNAT range (100.64.0.0/10).
+    This means our server is on the same carrier network as the client — rare
+    for a public deployment, but worth catching (e.g. testing on mobile hotspot).
+    """
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_RANGE
+    except ValueError:
+        return False
+
+def is_shared_ip(ip: str) -> bool:
+    """
+    Heuristic for CGNAT / corporate NAT detection.
+
+    CGNAT means thousands of mobile users share one public IP. From our server we
+    only ever see the post-NAT public IP — we can't see the RFC 6598 100.64.x.x
+    internal address. So we detect it by density: if >= SHARED_IP_THRESHOLD distinct
+    visitor IDs arrived from this IP in the last hour, it's almost certainly CGNAT
+    (mobile carrier) or corporate NAT.
+
+    Why this matters:
+      - CGNAT boxes sometimes rewrite TCP MSS to avoid fragmentation across the NAT.
+      - TTL is decremented by the extra routing hop through the carrier's NAT device.
+      - p0f may misidentify or produce a corrupted OS signature.
+      - Solution: skip TCP fingerprinting for shared IPs; rely on TLS + browser signals.
+    """
+    try:
+        if is_cgnat_ip(ip):
+            return True
+        cutoff = int(time.time()) - 3600
+        count  = get_db().visitors.count_documents(
+            {"ip": ip, "updated_at": {"$gte": cutoff}}
+        )
+        return count >= SHARED_IP_THRESHOLD
+    except Exception:
+        return False
 
 def extract_net_signals() -> str:
     """
@@ -105,10 +151,18 @@ def extract_net_signals() -> str:
         "accept_enc="  + request.headers.get("Accept-Encoding", ""),
     ]
 
-    # TCP fingerprint via p0f — needs client source port forwarded by nginx (X-Real-Port)
-    client_ip        = request.remote_addr or ""
-    client_port_hdr  = request.headers.get("X-Real-Port", "")
-    if client_ip and client_port_hdr.isdigit():
+    # TCP fingerprint via p0f — skipped for CGNAT / shared IPs.
+    # CGNAT boxes (mobile carriers) may rewrite TCP MSS and alter TTL as packets
+    # pass through the NAT device, making p0f produce a wrong or corrupted OS signature.
+    # TLS fingerprint is unaffected (operates at L5, above the NAT layer) so we
+    # still get strong OS-level discrimination on mobile via tls_cipher.
+    client_ip       = request.remote_addr or ""
+    client_port_hdr = request.headers.get("X-Real-Port", "")
+    shared          = is_shared_ip(client_ip) if client_ip else False
+
+    parts.append("shared_ip=" + ("1" if shared else "0"))
+
+    if not shared and client_ip and client_port_hdr.isdigit():
         tcp_fp = query_p0f(client_ip, int(client_port_hdr))
         if tcp_fp:
             parts.append("tcp_os=" + tcp_fp)
@@ -286,7 +340,7 @@ def find_by_fingerprint(fp_hash: str, fp_raw: str) -> str | None:
 
     return None
 
-def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None):
+def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None, shared_ip: bool = False):
     now = int(time.time())
     ua  = request.headers.get("User-Agent", "")
     ip  = request.remote_addr or ""
@@ -298,6 +352,7 @@ def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None)
     set_fields = {
         "fp_hash": fp_hash, "fp_raw": fp_raw,
         "updated_at": now, "ua": ua, "ip": ip,
+        "shared_ip": shared_ip,
     }
     if s_hash:
         set_fields["stable_hash"] = s_hash
@@ -441,6 +496,12 @@ def identify():
     if fp_raw:
         fp_hash = hashlib.sha256(fp_raw.encode()).hexdigest()
 
+    # Detect CGNAT / shared IP (used to decide whether to store tcp_os and for logging)
+    client_ip = request.remote_addr or ""
+    shared    = is_shared_ip(client_ip) if client_ip else False
+    if shared:
+        log.info("Shared IP detected (CGNAT/NAT): %s — TCP fingerprint skipped", client_ip)
+
     # Priority: existing cookie > fingerprint match > new ID
     visitor_id = get_id_from_cookie()
 
@@ -453,7 +514,7 @@ def identify():
     else:
         log.info("Returning visitor: %s", visitor_id)
 
-    upsert_visitor(visitor_id, fp_hash, fp_raw)
+    upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
 
     resp = make_response(jsonify({"id": visitor_id, "status": "ok"}))
     resp.headers["X-Ntrx-Id"] = visitor_id
