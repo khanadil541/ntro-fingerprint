@@ -24,18 +24,30 @@ echo "==> SSL certificate (skip if using IP / already have cert)"
 # sudo certbot --nginx -d $DOMAIN --non-interactive --agree-tos -m admin@$DOMAIN
 
 echo "==> Patching SERVER in id-generator.js"
-sed -i "s|YOUR_SERVER_DOMAIN|$DOMAIN|g" static/id-generator.js
+sed -i "s|YOUR_SERVER_DOMAIN|$DOMAIN|g" id-generator.js
 
-echo "==> Starting p0f (passive TCP fingerprinter)"
-# p0f captures TCP SYN packets on the ingress interface and exposes OS fingerprints
-# via Unix socket. Must start BEFORE gunicorn so it catches all connections.
-# -i eth0   : listen on main interface (change to ens5 on AWS, eth0 on GCP/DO)
-# -s        : Unix socket path Flask queries
-# -d        : daemonize
-# -u        : drop privileges after binding
-sudo pkill p0f 2>/dev/null || true
-sudo p0f -i eth0 -s /tmp/p0f.sock -d -u www-data
-sudo chmod 660 /tmp/p0f.sock
+echo "==> Installing p0f as a systemd service (survives crash + reboot)"
+IFACE=$(ip route | awk '/default/{print $5; exit}')   # auto-detect: eth0, ens5, etc.
+cat > /tmp/p0f.service <<EOF
+[Unit]
+Description=p0f passive TCP/IP fingerprinter
+After=network.target
+
+[Service]
+Type=forking
+ExecStartPre=/bin/rm -f /tmp/p0f.sock
+ExecStart=/usr/sbin/p0f -i ${IFACE} -s /tmp/p0f.sock -d -u www-data
+ExecStartPost=/bin/chmod 660 /tmp/p0f.sock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo mv /tmp/p0f.service /etc/systemd/system/p0f.service
+sudo systemctl daemon-reload
+sudo systemctl enable p0f
+sudo systemctl start p0f
 
 echo "==> Starting gunicorn"
 pkill gunicorn || true

@@ -22,14 +22,18 @@ import logging
 import struct
 import socket as _socket
 import ipaddress
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 from flask import (
     Flask, request, redirect, make_response,
     jsonify, Response
 )
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from werkzeug.middleware.proxy_fix import ProxyFix
 from pymongo import MongoClient, DESCENDING
+from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 
 load_dotenv()
 
@@ -39,6 +43,15 @@ APP_PORT   = int(os.getenv("APP_PORT", 10100))
 PUBLIC_URL = os.getenv("PUBLIC_URL", "")
 MONGO_URI  = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB   = os.getenv("MONGO_DB", "nitro_idgen")
+
+# Comma-separated list of domains allowed to embed the script and call /api/identify.
+# e.g. ALLOWED_ORIGINS=shop.com,crow.com,pewpie.com
+# Leave empty to allow all origins (local dev only — never do this in production).
+ALLOWED_ORIGINS: set[str] = set(
+    h.strip().lower()
+    for h in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if h.strip()
+)
 # p0f passive TCP fingerprinting daemon socket
 # Run before starting gunicorn: p0f -i eth0 -s /tmp/p0f.sock -d -u www-data
 P0F_SOCKET      = os.getenv("P0F_SOCKET", "/tmp/p0f.sock")
@@ -69,13 +82,27 @@ CORS(app, supports_credentials=True, origins="*",
      expose_headers=["X-Ntrx-Id", "ETag", "Cache-Control"],
      allow_headers=["Content-Type", "Authorization"])
 
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    default_limits=[],
+    storage_uri=os.getenv("RATELIMIT_STORAGE_URI", "memory://"),
+)
+
 # ─── Database ──────────────────────────────────────────────────────────────────
 _mongo_client = None
 
 def get_db():
     global _mongo_client
     if _mongo_client is None:
-        _mongo_client = MongoClient(MONGO_URI)
+        _mongo_client = MongoClient(
+            MONGO_URI,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
+            retryWrites=True,
+            retryReads=True,
+        )
     return _mongo_client[MONGO_DB]
 
 def init_db():
@@ -367,6 +394,48 @@ def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None,
         upsert=True,
     )
 
+def is_safe_return_url(url: str) -> bool:
+    """
+    Prevent open redirect: only allow redirecting back to registered origins.
+    If ALLOWED_ORIGINS is empty (dev mode), allow any http/https URL.
+    """
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = parsed.netloc.lower().split(":")[0]
+        if not host:
+            return False
+        if not ALLOWED_ORIGINS:
+            return True  # dev mode — no restriction
+        return any(
+            host == allowed or host.endswith("." + allowed)
+            for allowed in ALLOWED_ORIGINS
+        )
+    except Exception:
+        return False
+
+def check_origin() -> bool:
+    """
+    Returns True if the request Origin is in ALLOWED_ORIGINS (or no list is configured).
+    Used to block unauthorised third-party servers from using our identity endpoint.
+    """
+    if not ALLOWED_ORIGINS:
+        return True  # dev mode
+    origin = request.headers.get("Origin", "")
+    if not origin:
+        return True  # server-to-server call, no Origin header
+    try:
+        host = urlparse(origin).netloc.lower().split(":")[0]
+        return any(
+            host == allowed or host.endswith("." + allowed)
+            for allowed in ALLOWED_ORIGINS
+        )
+    except Exception:
+        return False
+
 def add_cors_headers(resp: Response) -> Response:
     origin = request.headers.get("Origin", "*")
     resp.headers["Access-Control-Allow-Origin"]      = origin
@@ -389,10 +458,10 @@ def sync():
     Sets a server-side HttpOnly cookie (bypasses Safari ITP),
     then redirects back with ?ntrx_id= in the URL.
     """
-    ret = request.args.get("ret", "/")
+    ret = request.args.get("ret", "")
 
-    # Validate redirect target (prevent open redirect)
-    if not ret.startswith("http"):
+    # Prevent open redirect — only redirect to registered origins
+    if not is_safe_return_url(ret):
         ret = "/"
 
     visitor_id = get_id_from_cookie() or new_id()
@@ -478,10 +547,14 @@ def iframe():
 
 # ── Layer 4: JS Fingerprint API ─────────────────────────────────────────────────
 @app.route("/api/identify", methods=["POST"])
+@limiter.limit("60 per minute; 500 per hour")
 def identify():
     data    = request.get_json(silent=True) or {}
     fp_raw  = data.get("fp_raw", "")
     fp_hash = data.get("fp_hash", "")
+
+    if not check_origin():
+        return jsonify({"error": "unauthorized origin"}), 403
 
     if not fp_raw and not fp_hash:
         return jsonify({"error": "missing fingerprint"}), 400

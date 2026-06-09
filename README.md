@@ -67,7 +67,7 @@ Any site embeds:
   <script src="//yourserver.com/id-generator.js"></script>
 
                     ┌─────────────────────────────┐
-                    │       id-generator_v1.js      │
+                    │        id-generator.js        │
                     │  (runs in visitor's browser)  │
                     └──────────────┬──────────────┘
                                    │ 7-layer identity resolution
@@ -127,7 +127,7 @@ Collects browser and hardware signals, sends them to `/api/identify`. The server
 
 ## Signal Stack — What Goes Into the Fingerprint
 
-### Client-side signals (`id-generator_v1.js`)
+### Client-side signals (`id-generator.js`)
 
 These are collected in JavaScript and sent as `fp_raw` to the server.
 
@@ -249,17 +249,12 @@ Client (Windows 10)
 
 ```
 .
-├── id-generator_v1.js      ← THE client script — embed on any site (v3 internally)
-├── id-generator.js         ← Old simple version — superseded, kept for reference
+├── id-generator.js         ← THE client script — embed on any site
 ├── server.py               ← Flask backend (Python) — all identity logic
 ├── nginx.conf              ← nginx: TLS termination + signal forwarding
 ├── deploy.sh               ← One-shot Ubuntu/EC2 setup script
 ├── requirements.txt        ← Python dependencies
 ├── .env                    ← Environment variables (MONGO_URI, PUBLIC_URL, etc.)
-│
-├── server/                 ← OLD Node.js backend — fully superseded by server.py
-│   ├── server.js           ← Do not use — flat JSON file, no fuzzy match, no scale
-│   └── identities.json     ← Old flat-file DB
 │
 └── fingerprinting/
     ├── testcase.html
@@ -312,7 +307,7 @@ bash deploy.sh yourdomain.com
 
 This installs nginx, certbot, MongoDB, p0f, gunicorn, configures TLS, and starts all services.
 
-**Important:** After deploy, update the `SERVER` variable at the top of `id-generator_v1.js`:
+**Important:** After deploy, update the `SERVER` variable at the top of `id-generator.js`:
 ```js
 var SERVER = "https://yourdomain.com";
 ```
@@ -425,7 +420,7 @@ Our bypass strategy:
 
 Instagram's WebView, Facebook's in-app browser, and Twitter's in-app browser all block redirects and restrict iframe sandboxing.
 
-`id-generator_v1.js` detects these via User-Agent (`/Instagram|FBAN|FBAV|Twitter|LinkedInApp/`) and automatically skips Layer 1 (redirect) and Layer 5 (iframe).
+`id-generator.js` detects these via User-Agent (`/Instagram|FBAN|FBAV|Twitter|LinkedInApp/`) and automatically skips Layer 1 (redirect) and Layer 5 (iframe).
 
 Identity falls back to: **ETag → fingerprint → localStorage**. Accuracy in Instagram in-app is ~75–85% because the HTTP cache can be cleared by the OS.
 
@@ -514,33 +509,20 @@ CGNAT (mobile carrier detected):
 - [x] CGNAT detection via shared-IP density heuristic (≥8 distinct visitors from same IP/hour)
 - [x] TCP fingerprint skipped for CGNAT/shared IPs — carrier boxes corrupt TCP headers
 - [x] `shared_ip` flag stored per visitor in MongoDB for traffic type analytics
+- [x] Open redirect fixed in `/sync` — validates `ret` against `ALLOWED_ORIGINS` whitelist
+- [x] Rate limiting on `/api/identify` — 60/min, 500/hour per IP via `flask-limiter`
+- [x] Origin validation on `/api/identify` — blocks unauthorized domains
+- [x] p0f runs as a systemd service — auto-restarts on crash and reboot
+- [x] MongoDB connection retry — `serverSelectionTimeoutMS`, `retryWrites`, `retryReads`
+- [x] Math precision fingerprint (`Math.sin/cos/tan`) — CPU arithmetic differences AMD/Intel/ARM
+- [x] WebGL shader precision test — GPU driver version differences via GLSL float output
+- [x] Speech synthesis voices — OS version and language pack differences
+- [x] Old Node.js backend deleted (`server/server.js`, `server/identities.json`)
+- [x] Client script consolidated to `id-generator.js` (old simple version removed)
 
 ---
 
 ## What Still Needs Doing
-
-### Security (required before production)
-
-- [ ] **Open redirect in `/sync`** — `ret.startswith("http")` allows any external URL. Fix: validate `ret` against a whitelist of your registered domains.
-- [ ] **Rate limiting on `/api/identify`** — currently open to the world. Add `flask-limiter`: `pip install flask-limiter`.
-- [ ] **Origin validation** — check `Origin` header on `/api/identify` against a registered domain list to prevent unauthorized use of your server.
-
-### Production hardening
-
-- [ ] **p0f as a systemd service** — `deploy.sh` daemonizes p0f with `-d` but it won't restart on crash or reboot. Add a `/etc/systemd/system/p0f.service` unit file.
-- [ ] **MongoDB connection retry** — current code creates one `MongoClient` and never reconnects on drop. Add retry logic or use `pymongo`'s built-in `serverSelectionTimeoutMS`.
-- [ ] **Fix `deploy.sh` line 27** — references `static/id-generator.js` which doesn't exist. Should be `id-generator_v1.js` at the project root.
-
-### Fingerprint quality improvements
-
-- [ ] **Math precision fingerprint** — `Math.sin(1)`, `Math.cos(1)`, `Math.tan(1)` return subtly different floats on AMD vs Intel vs ARM CPUs. Free hardware entropy, zero latency, not yet added.
-- [ ] **WebGL shader precision test** — run a GLSL shader with a known input and compare the float output. GPU driver version causes tiny differences not captured by the renderer string alone.
-- [ ] **Speech synthesis voices** — `window.speechSynthesis.getVoices()` returns a list that differs per OS version and installed language packs.
-
-### Cleanup
-
-- [ ] **Delete `server/server.js` and `server/identities.json`** — old Node.js backend, completely superseded by `server.py`. Leaving it causes confusion.
-- [ ] **Rename `id-generator_v1.js` → `id-generator.js`** and delete the old simple `id-generator.js`. The current naming is backwards — v1 is actually the more advanced version.
 
 ### Future — the 0.5% ML territory
 
