@@ -478,6 +478,44 @@
   }
 
   /* ════════════════════════════════════════════════════════════════════════
+   *  Cross-tab ID reconciliation — BroadcastChannel
+   *
+   *  Root cause of two-tabs-different-ID on first visit:
+   *    Both tabs open before either has a cookie → each gets a different random
+   *    ID from /pixel.gif. The fingerprint API (callApi) would return the same
+   *    canonical ID for both, but the old fast-path callbacks discarded it.
+   *
+   *  Fix:
+   *    1. Fast-path callApi callbacks now call reconcile(serverId) instead of
+   *       ignoring the response. reconcile() saves the correct ID to storage
+   *       and broadcasts it to every other open tab via BroadcastChannel.
+   *    2. Every tab listens on the channel and immediately adopts the canonical
+   *       ID — no reload required.
+   * ════════════════════════════════════════════════════════════════════════ */
+  var _bc = null;
+  try {
+    _bc = new BroadcastChannel("ntrx_sync");
+    _bc.onmessage = function (e) {
+      var id = e.data && e.data.id;
+      if (!id || id.indexOf(PREFIX) !== 0 || id === window.__ntrxId) return;
+      // Another tab resolved the canonical ID — adopt it immediately
+      localSave(id);
+      window.__ntrxId = id;
+      try { document.dispatchEvent(new CustomEvent("ntrx_ready", { detail: { id: id } })); }
+      catch (_) {}
+    };
+  } catch (_) {}
+
+  function reconcile(serverId) {
+    // Called after a fast-path emit (ETag/iframe/IDB) when the fingerprint API
+    // returns the server's canonical ID. Updates storage and notifies other tabs.
+    if (!serverId || serverId === window.__ntrxId) return;
+    localSave(serverId);
+    window.__ntrxId = serverId;
+    try { if (_bc) _bc.postMessage({ id: serverId }); } catch (_) {}
+  }
+
+  /* ════════════════════════════════════════════════════════════════════════
    *  Main orchestration
    * ════════════════════════════════════════════════════════════════════════ */
   function run() {
@@ -500,7 +538,7 @@
     idbGet(function (idbId) {
       if (idbId) {
         emit(idbId);
-        collectFp(function (raw, hash) { callApi(raw, hash, function () {}); });
+        collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
         return;
       }
 
@@ -508,7 +546,7 @@
       tryPixelEtag(function (etagId) {
         if (etagId) {
           emit(etagId);
-          collectFp(function (raw, hash) { callApi(raw, hash, function () {}); });
+          collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
           return;
         }
 
@@ -516,7 +554,7 @@
         tryIframe(function (iframeId) {
           if (iframeId) {
             emit(iframeId);
-            collectFp(function (raw, hash) { callApi(raw, hash, function () {}); });
+            collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
             return;
           }
 
