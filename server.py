@@ -65,14 +65,42 @@ P0F_STATUS_OK   = 0x10
 # NEVER set this on a public-facing server.
 _TEST_MODE = os.getenv("NTRX_TEST_MODE", "0") == "1"
 
+# Identity-assignment policy when a request arrives with NO stored id — i.e. no
+# server cookie AND no client-presented known_id (localStorage/IndexedDB both gone):
+#
+#   "strict"  (default) — to DISTINGUISH identical devices. On empty storage, mint a
+#               fresh random id and NEVER adopt one via fingerprint. Two byte-identical
+#               clean devices each make their own request → each gets its own random id,
+#               which is then persisted on the device and read back on return. The
+#               fingerprint is kept only as a soft analytics signal, never to assign
+#               identity. Cost: a device that wipes EVERY storage vector looks new
+#               (it is then indistinguishable from a fresh identical device) — minimised
+#               by honouring the client-presented known_id and by redundant storage.
+#
+#   "recover" — opt in: re-adopt an existing id via fingerprint match. Enables anonymous
+#               CROSS-SITE identity (same device → same id on site B, even in Safari),
+#               but MERGES two identical devices into one id. Mutually exclusive with the
+#               strict goal — you cannot both distinguish clones and link across sites.
+#
+#   "recover-if-unambiguous" — middle ground tuned for RETURNING-VISITOR accuracy. On empty
+#               storage, re-adopt an existing id ONLY when exactly ONE record matches the
+#               fingerprint (a wiped device whose fingerprint is unique in the DB → recovered).
+#               If TWO OR MORE records match, the fingerprint is shared by multiple devices, so
+#               mint a fresh id rather than pile them onto one. Net effect: recovers most
+#               full-wipe cases, while capping false merges. Accepted small cost: the SECOND of
+#               two identical devices still merges into the first (only one match exists at that
+#               moment); merges stop once 2+ identical records coexist.
+MERGE_POLICY = os.getenv("NTRX_MERGE_POLICY", "strict").strip().lower()
+
 PREFIX     = "ntrx_"
 COOKIE_KEY = "ntrx_visitor_id"
 ETAG_KEY   = "ntrx_etag_id"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 10   # 10 years
 SIMILARITY_THRESHOLD = 0.80   # 80% match — creates clean separation between:
-                               #   same user, slight variation  (fonts added, etc.) → ~0.91
-                               #   different user, same model   (same iPhone model)  → ~0.72
-                               # 0.72 was too low: same-model pairs scored ~0.74 → false positive
+                               #   same device, slight variation (fonts added, etc.) → ~0.86
+                               #   different device, same model  (same iPhone model)  → ~0.67
+                               # A lower 0.72 threshold was unsafe: same-model pairs reached
+                               # ~0.74 → false positive. 0.80 sits in the gap with margin.
 # Signals unlikely to change between sessions — used for fast indexed lookup.
 # screen: device model fingerprint (390×844×3 = iPhone 14, unique per model).
 # math:   CPU arithmetic precision — same CPU → same float results.
@@ -347,6 +375,20 @@ def get_id_from_cookie() -> str | None:
     v = request.cookies.get(COOKIE_KEY)
     return v if v and v.startswith(PREFIX) else None
 
+# A client-presented id must look like one we (or the JS fallback) minted:
+# "ntrx_" + hex. Length is bounded but lenient — server ids are 48 hex, the JS
+# crypto fallback is 48 hex, and the legacy hash fallback can be longer.
+_CLIENT_ID_RE = re.compile(r"^ntrx_[0-9a-f]{24,96}$")
+
+def is_valid_client_id(v) -> bool:
+    """
+    True if the value is a well-formed visitor id the client claims to already hold
+    (from localStorage / IndexedDB). Honouring it can only ever RECOVER the same
+    device — a separate identical device never holds another device's id — so it is
+    safe to trust as identity and can never merge two distinct devices.
+    """
+    return isinstance(v, str) and bool(_CLIENT_ID_RE.match(v))
+
 def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     """
     Compare two raw fingerprint strings component by component.
@@ -371,21 +413,26 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     weights = {
         "webgl2":     1.5,   # WebGL2 shader precision — GPU driver level (before "webgl"!)
         "webgl":      3.0,   # GPU renderer + extension list — most stable hardware signal
-        "audio":      2.5,   # DSP hardware differences
+        "audio":      2.5,   # DSP hardware differences — discriminates same-model instances
+        "tls_cipher": 2.5,   # OS TLS cipher order — carries the OS-stack discrimination (before "tls")
+        "tls_proto":  1.0,   # TLS version — near-constant (almost all TLSv1.3); low entropy (before "tls")
+        "tls":        2.5,   # fallback for any other tls_* key
         "hw":         2.0,   # CPU cores, device memory
-        "tls":        2.5,   # OS TLS stack (tls_proto, tls_cipher)
         "tcp":        2.0,   # OS TCP stack via p0f (tcp_os)
+        "canvas":     1.5,   # GPU+driver+OS rendering — a real per-device discriminator
         "fonts":      1.5,   # Installed font list
         "screen":     1.5,   # Resolution + DPR
+        "wgs":        1.0,   # WebGL shader pixel output — GPU+driver (was silently 0.5)
         "kbd":        1.0,   # Keyboard layout map — OS language pack
         "tz":         1.0,   # Timezone
-        "canvas":     1.0,   # GPU rendering (can change with driver update)
+        "speech":     0.5,   # Speech-synthesis voices — OS/language packs (semi-stable)
+        "math":       0.5,   # CPU arithmetic precision — low entropy (most archs agree)
         "accept_enc": 0.0,   # infrastructure: same for every modern browser (before "accept"!)
         "accept":     0.4,   # Accept-Language — reflects user locale
         "shared_ip":  0.0,   # infrastructure: IP-sharing flag, not a device property
         "css":        0.5,
         "nav":        0.5,
-        "conn":       0.2,   # Connection type (wifi/cellular) — soft signal
+        "conn":       0.0,   # Connection type (wifi/cellular) CHANGES across networks → never weight it
         "http2":      0.3,
     }
 
@@ -460,6 +507,50 @@ def find_by_fingerprint(fp_hash: str, fp_raw: str) -> str | None:
         return best_id
 
     return None
+
+def find_fingerprint_candidates(fp_hash: str, fp_raw: str, max_needed: int = 2) -> set[str]:
+    """
+    Return up to `max_needed` DISTINCT visitor ids whose fingerprint matches
+    (exact fp_hash → stable_hash+webgl → fuzzy ≥ threshold). Used by the
+    'recover-if-unambiguous' policy: exactly 1 candidate → safe to re-adopt
+    (a unique wiped device); 2+ → the fingerprint is shared, so mint a new id to
+    avoid a false merge. Short-circuits as soon as max_needed ids are found.
+    """
+    col = get_db().visitors
+    found: set[str] = set()
+
+    webgl_val = next(
+        (chunk.partition("=")[2] for chunk in fp_raw.split("||") if chunk.startswith("webgl=")),
+        None,
+    )
+
+    # 1. Exact hash
+    for d in col.find({"fp_hash": fp_hash}, {"_id": 1}, limit=max_needed):
+        found.add(d["_id"])
+    if len(found) >= max_needed:
+        return found
+
+    # 2. stable_hash + webgl
+    s_hash = stable_hash_from_raw(fp_raw)
+    if s_hash:
+        q: dict = {"stable_hash": s_hash}
+        if webgl_val:
+            q["webgl_renderer"] = webgl_val
+        for d in col.find(q, {"_id": 1}, limit=max_needed):
+            found.add(d["_id"])
+        if len(found) >= max_needed:
+            return found
+
+    # 3. Fuzzy scan (scoped to same webgl renderer to avoid a full-collection scan)
+    q = {"webgl_renderer": webgl_val} if webgl_val else {}
+    for d in col.find(q, {"_id": 1, "fp_raw": 1}, limit=2000):
+        if not d.get("fp_raw"):
+            continue
+        if fp_similarity(fp_raw, d["fp_raw"]) >= SIMILARITY_THRESHOLD:
+            found.add(d["_id"])
+            if len(found) >= max_needed:
+                break
+    return found
 
 def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None, shared_ip: bool = False):
     now = int(time.time())
@@ -685,28 +776,71 @@ def identify():
     if shared:
         log.info("Shared IP detected (CGNAT/NAT): %s — TCP fingerprint skipped", client_ip)
 
-    # Priority: existing cookie > fingerprint match > new ID.
-    # Hold a per-fingerprint lock during the find→create window so concurrent
-    # requests for the same brand-new device don't each create a separate record.
-    visitor_id = get_id_from_cookie()
+    def _respond(vid: str) -> Response:
+        resp = make_response(jsonify({"id": vid, "status": "ok"}))
+        resp.headers["X-Ntrx-Id"] = vid
+        set_id_cookie(resp, vid)
+        return add_cors_headers(resp)
 
-    if not visitor_id:
+    # ── Identity resolution ──────────────────────────────────────────────────
+    # Authority order: server cookie → client-presented known_id → policy.
+    #
+    # The cookie OR a known_id (from localStorage/IndexedDB that survived even if
+    # the cookie was cleared by Safari ITP) is a *stored* identity. A separate
+    # identical device never holds this device's stored id, so trusting it can only
+    # ever recover the SAME device — it can never merge two distinct devices, and it
+    # is fully stable across WiFi/cellular/VPN changes (it's stored, not derived).
+    visitor_id = get_id_from_cookie()
+    if not visitor_id and is_valid_client_id(data.get("known_id")):
+        visitor_id = data["known_id"]
+        log.info("Returning visitor (client storage): %s", visitor_id)
+
+    if visitor_id:
+        upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
+        return _respond(visitor_id)
+
+    # No stored id anywhere — brand-new device, one that wiped all storage, or the
+    # same device arriving on a DIFFERENT site (cross-site, Safari: no shared cookie).
+    if MERGE_POLICY == "recover":
+        # Opt-in: re-adopt an existing id via fingerprint. This is the cross-site
+        # bridge (same device → same fingerprint → same id on site B). WILL also
+        # merge two identical devices into one id. Lock the find→create window so
+        # concurrent first-contacts for the same device don't each create a record.
         with _fp_lock(fp_hash):
             visitor_id = find_by_fingerprint(fp_hash, fp_raw)
-            if not visitor_id:
+            if visitor_id:
+                log.info("Returning visitor (fingerprint recover): %s", visitor_id)
+            else:
                 visitor_id = new_id()
                 log.info("New visitor created: %s", visitor_id)
-            else:
-                log.info("Returning visitor: %s", visitor_id)
             upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
-    else:
-        log.info("Returning visitor (cookie): %s", visitor_id)
-        upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
+        return _respond(visitor_id)
 
-    resp = make_response(jsonify({"id": visitor_id, "status": "ok"}))
-    resp.headers["X-Ntrx-Id"] = visitor_id
-    set_id_cookie(resp, visitor_id)
-    return add_cors_headers(resp)
+    if MERGE_POLICY == "recover-if-unambiguous":
+        # Re-adopt only when the fingerprint uniquely identifies one record; mint
+        # when it's shared by 2+ devices. Tuned for returning-visitor accuracy.
+        with _fp_lock(fp_hash):
+            candidates = find_fingerprint_candidates(fp_hash, fp_raw)
+            if len(candidates) == 1:
+                visitor_id = next(iter(candidates))
+                log.info("Returning visitor (unambiguous fingerprint): %s", visitor_id)
+            else:
+                visitor_id = new_id()
+                log.info("New visitor (%d fingerprint candidates → mint): %s",
+                         len(candidates), visitor_id)
+            upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
+        return _respond(visitor_id)
+
+    # strict (default): mint a fresh id. The fingerprint is NOT consulted for
+    # assignment, so two identical brand-new devices always get different ids — but
+    # the same device on a different site also gets a new id (no cross-site link).
+    # Same-device convergence within a site (e.g. several tabs opening at once before
+    # storage is set) is handled client-side via BroadcastChannel + the cookie/known_id
+    # we set on this response, not by collapsing devices server-side.
+    visitor_id = new_id()
+    log.info("New visitor (strict mint): %s", visitor_id)
+    upsert_visitor(visitor_id, fp_hash, fp_raw, shared_ip=shared)
+    return _respond(visitor_id)
 
 
 # ── Static: id-generator.js ─────────────────────────────────────────────────────

@@ -60,6 +60,7 @@
         "; expires=" + exp + "; path=/; SameSite=Lax";
     } catch (_) {}
     try { indexedDB && idbSave(id); } catch (_) {}
+    try { cacheSave(id); } catch (_) {}
   }
 
   function localGet() {
@@ -105,6 +106,38 @@
         } catch (_) { cb(null); }
       };
       req.onerror = function () { cb(null); };
+    } catch (_) { cb(null); }
+  }
+
+  /* ── Cache Storage helpers ────────────────────────────────────────────────
+   * One more durable vector for returning-visitor recognition: the Cache API
+   * (window context, HTTPS) survives some clears that wipe localStorage, and is
+   * keyed under our own pseudo-URL so it never collides with real cached assets.
+   * Purely a redundancy layer — the user can still clear it; nothing undeletable. */
+  var CACHE_NS  = "ntrx_kv";
+  var CACHE_URL = "/__ntrx_id";
+
+  function cacheSave(id) {
+    try {
+      if (!window.caches) return;
+      window.caches.open(CACHE_NS).then(function (c) {
+        try { c.put(CACHE_URL, new Response(id)); } catch (_) {}
+      }).catch(function () {});
+    } catch (_) {}
+  }
+
+  function cacheGet(cb) {
+    try {
+      if (!window.caches) return cb(null);
+      window.caches.open(CACHE_NS)
+        .then(function (c) { return c.match(CACHE_URL); })
+        .then(function (resp) {
+          if (!resp) return cb(null);
+          resp.text().then(function (v) {
+            cb(v && v.indexOf(PREFIX) === 0 ? v : null);
+          }).catch(function () { cb(null); });
+        })
+        .catch(function () { cb(null); });
     } catch (_) { cb(null); }
   }
 
@@ -237,6 +270,26 @@
     h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35);
     h ^= h >>> 16;
     return (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  /* Random ID — last-resort fallback when the server can't mint one (offline /
+   * blocked). MUST be random, NOT fingerprint-derived: two identical devices that
+   * both fall back offline would otherwise compute the same hash and collide.
+   * Once emitted it is persisted by localSave() and presented as known_id on the
+   * next online visit, so it becomes the device's stable canonical id. */
+  function randomId() {
+    try {
+      var b = new Uint8Array(24);
+      (window.crypto || window.msCrypto).getRandomValues(b);
+      var s = "";
+      for (var i = 0; i < b.length; i++) s += (b[i] & 0xff).toString(16).padStart(2, "0");
+      return PREFIX + s;   // ntrx_ + 48 hex — same shape as server ids
+    } catch (_) {
+      // No crypto API: mix time + Math.random for per-instance entropy.
+      return PREFIX +
+        murmurhash3(String(Date.now()) + ":" + Math.random()) +
+        murmurhash3(Math.random() + ":" + String(Date.now()));
+    }
   }
 
   /* Canvas — subtle text rendering differences per GPU/OS */
@@ -533,15 +586,22 @@
     keyboardFp(function (kbd) { signals.kbd = kbd; done(); });
   }
 
-  /* POST to /api/identify — server does fuzzy matching */
-  function callApi(raw, hash, cb) {
+  /* POST to /api/identify.
+   * knownId: the id this browser already holds in localStorage/IndexedDB (or null).
+   * We send it so the server re-adopts it even if the server cookie was cleared
+   * (Safari ITP) while other storage survived. A separate identical device never
+   * holds this id, so sending it can never merge two devices — it only keeps the
+   * SAME device stable across storage loss and network changes. */
+  function callApi(raw, hash, knownId, cb) {
     if (!window.fetch) return cb(null);
+    var payload = { fp_raw: raw, fp_hash: hash };
+    if (knownId && knownId.indexOf(PREFIX) === 0) payload.known_id = knownId;
     fetch(SERVER + "/api/identify", {
       method:      "POST",
       credentials: "include",
       mode:        "cors",
       headers:     { "Content-Type": "application/json" },
-      body:        JSON.stringify({ fp_raw: raw, fp_hash: hash }),
+      body:        JSON.stringify(payload),
     })
       .then(function (r) {
         var hid = r.headers.get("X-Ntrx-Id");
@@ -602,7 +662,9 @@
     var cached = localGet();
   if (cached) {
     collectFp(function (raw, hash) {
-      callApi(raw, hash, function (serverId) {
+      // Present the cached id as known_id so the server keeps it (and won't mint
+      // a new one) even if its cookie was cleared. Stays stable across networks.
+      callApi(raw, hash, cached, function (serverId) {
         emit(serverId || cached);   // server is source of truth
       });
     });
@@ -610,11 +672,14 @@
     return;
   }
 
-    /* Step 3 — Check IndexedDB (survives Safari ITP clear) */
+    /* Step 3 — Check deep storage: IndexedDB then Cache API (both survive some
+     * clears that wipe localStorage/cookies). Whichever still holds the id wins. */
     idbGet(function (idbId) {
-      if (idbId) {
-        emit(idbId);
-        collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
+     cacheGet(function (cacheId) {
+      var deepId = idbId || cacheId;
+      if (deepId) {
+        emit(deepId);
+        collectFp(function (raw, hash) { callApi(raw, hash, deepId, reconcile); });
         return;
       }
 
@@ -636,15 +701,15 @@
         tryIframe(function (iframeId) {
           if (iframeId) {
             emit(iframeId);
-            collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
+            collectFp(function (raw, hash) { callApi(raw, hash, iframeId, reconcile); });
             return;
           }
 
           collectFp(function (raw, hash) {
-            callApi(raw, hash, function (apiId) {
+            callApi(raw, hash, null, function (apiId) {
               if (apiId) { emit(apiId); return; }
               if (!doSyncRedirect()) {
-                emit(PREFIX + hash + murmurhash3(hash));
+                emit(randomId());   // random, not hash-derived → twins stay distinct
               }
             });
           });
@@ -659,28 +724,29 @@
         tryPixelEtag(function (etagId) {
           if (etagId) {
             emit(etagId);
-            collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
+            collectFp(function (raw, hash) { callApi(raw, hash, etagId, reconcile); });
             return;
           }
 
           tryIframe(function (iframeId) {
             if (iframeId) {
               emit(iframeId);
-              collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
+              collectFp(function (raw, hash) { callApi(raw, hash, iframeId, reconcile); });
               return;
             }
 
             collectFp(function (raw, hash) {
-              callApi(raw, hash, function (apiId) {
+              callApi(raw, hash, null, function (apiId) {
                 if (apiId) { emit(apiId); return; }
                 if (!doSyncRedirect()) {
-                  emit(PREFIX + hash + murmurhash3(hash));
+                  emit(randomId());   // random, not hash-derived → twins stay distinct
                 }
               });
             });
           });
         });
       }
+     });
     });
   }
 

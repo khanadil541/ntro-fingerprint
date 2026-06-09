@@ -28,6 +28,8 @@ Dependencies (http mode only):
 import argparse
 import asyncio
 import hashlib
+import itertools
+import os
 import random
 import sys
 import time
@@ -39,30 +41,38 @@ from typing import Dict, List, Optional
 # MongoDB, no network). If you change these functions in server.py, update here.
 
 _NA_SUFFIXES = ("_na", "_err", "_timeout")
-_STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas", "screen", "math", "wgs"}
+# Hardware/OS-stable signals used for the indexed stable_hash. Mirrors server.py
+# STABLE_KEYS exactly (incl. kbd — kbd_na on mobile/Safari is excluded as unavailable).
+_STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas", "screen", "math", "wgs", "kbd"}
 
+# Mirrors server.py fp_similarity weights — keep in sync.
+# More-specific prefixes BEFORE less-specific ones ("webgl2" before "webgl",
+# "tls_cipher"/"tls_proto" before "tls", "accept_enc" before "accept").
+# Network-dependent / infrastructure signals get 0.0 so they can't penalise a
+# same-device match across network changes or inflate same-model scores.
 _SIM_WEIGHTS = {
-    # More-specific prefixes BEFORE less-specific ones: "webgl2" must come
-    # before "webgl" or it matches the "webgl" prefix and gets weight 3.0.
-    # Infrastructure signals (same for every device on a shared IP/network) get
-    # 0.0 — they cannot distinguish devices and would inflate same-model scores.
     "webgl2":     1.5,
     "webgl":      3.0,
     "audio":      2.5,
-    "hw":         2.0,
+    "tls_cipher": 2.5,
+    "tls_proto":  1.0,   # near-constant (almost all TLSv1.3) — low entropy
     "tls":        2.5,
+    "hw":         2.0,
     "tcp":        2.0,
+    "canvas":     1.5,   # GPU+driver+OS rendering — per-device discriminator
     "fonts":      1.5,
     "screen":     1.5,
+    "wgs":        1.0,
     "kbd":        1.0,
     "tz":         1.0,
-    "canvas":     1.0,
+    "speech":     0.5,
+    "math":       0.5,
     "accept_enc": 0.0,   # infrastructure: same for every modern browser (before "accept"!)
     "accept":     0.4,   # Accept-Language — reflects user locale
     "shared_ip":  0.0,   # infrastructure: IP-sharing flag, not a device property
     "css":        0.5,
     "nav":        0.5,
-    "conn":       0.2,
+    "conn":       0.0,   # connection type CHANGES across networks → never weight it
     "http2":      0.3,
 }
 
@@ -109,6 +119,86 @@ def fp_similarity(raw_a: str, raw_b: str) -> float:
             if va and vb and va == vb:
                 matched += w
     return matched / total if total else 0.0
+
+
+# ─── Identity resolution (mirrors server.py identify() — keep in sync) ───────────
+# This is the layer that actually decides a visitor id. Fingerprint similarity
+# CANNOT separate byte-identical hardware, so the policy picks the trade-off:
+#   recover (default) — no stored id ⇒ re-adopt via fingerprint. Enables cross-site
+#                       identity (same device → same id on site B, incl. Safari),
+#                       at the cost of merging identical devices.
+#   strict (opt-in)   — no stored id ⇒ mint new. Keeps identical devices distinct,
+#                       but gives up anonymous cross-site identity.
+
+_id_counter = itertools.count(1)
+
+def mint_id() -> str:
+    """Fresh, globally-unique id — the analogue of server.new_id()."""
+    return "ntrx_" + f"{next(_id_counter):048x}"
+
+def _valid_client_id(v) -> bool:
+    return isinstance(v, str) and v.startswith("ntrx_") and 24 <= len(v[5:]) <= 96
+
+def _find_by_fp(store: List[dict], fp_hash: str, fp_raw: str,
+                threshold: float = 0.80) -> Optional[str]:
+    """Mirror of server.find_by_fingerprint: exact hash → stable_hash → fuzzy."""
+    for rec in store:
+        if rec["fp_hash"] == fp_hash:
+            return rec["id"]
+    sh = stable_hash_from_raw(fp_raw)
+    if sh:
+        for rec in store:
+            if rec.get("stable_hash") == sh:
+                return rec["id"]
+    best_id, best = None, 0.0
+    for rec in store:
+        s = fp_similarity(fp_raw, rec["fp_raw"])
+        if s > best:
+            best, best_id = s, rec["id"]
+    return best_id if best >= threshold else None
+
+def _fp_candidates(store: List[dict], fp_hash: str, fp_raw: str,
+                   max_needed: int = 2) -> set:
+    """Mirror of server.find_fingerprint_candidates: distinct matching ids (capped)."""
+    found = set()
+    for rec in store:
+        if rec["fp_hash"] == fp_hash:
+            found.add(rec["id"])
+    sh = stable_hash_from_raw(fp_raw)
+    if sh:
+        for rec in store:
+            if rec.get("stable_hash") == sh:
+                found.add(rec["id"])
+    for rec in store:
+        if fp_similarity(fp_raw, rec["fp_raw"]) >= 0.80:
+            found.add(rec["id"])
+        if len(found) >= max_needed:
+            break
+    return found
+
+def resolve_identity(store: List[dict], *, cookie_id: Optional[str],
+                     known_id: Optional[str], fp_raw: str,
+                     policy: str = "recover") -> str:
+    """
+    Pure model of server.py's identify() identity decision. `store` is the shared
+    visitors collection. Returns the resolved id and appends the record.
+    """
+    fp_hash = make_fp_hash(fp_raw)
+    vid = cookie_id if _valid_client_id(cookie_id) else None
+    if not vid and _valid_client_id(known_id):
+        vid = known_id                       # client-presented stored id wins
+    if not vid:
+        if policy == "recover":
+            vid = _find_by_fp(store, fp_hash, fp_raw) or mint_id()
+        elif policy == "recover-if-unambiguous":
+            cands = _fp_candidates(store, fp_hash, fp_raw)
+            vid = next(iter(cands)) if len(cands) == 1 else mint_id()
+        else:  # strict
+            vid = mint_id()
+    store.append({"id": vid, "fp_hash": fp_hash, "fp_raw": fp_raw,
+                  "stable_hash": stable_hash_from_raw(fp_raw)})
+    return vid
+
 
 # ─── Realistic device profiles ──────────────────────────────────────────────────
 # Each "model" represents a device class (iPhone 14, Galaxy S22, etc.).
@@ -331,6 +421,32 @@ def make_fp_hash(fp_raw: str) -> str:
     return hashlib.sha256(fp_raw.encode()).hexdigest()
 
 
+def _set_signal(raw: str, key: str, val: str) -> str:
+    """Return raw with `key` set to `val` (replacing any existing key)."""
+    parts = [p for p in raw.split("||") if not p.startswith(key + "=")]
+    parts.append(f"{key}={val}")
+    return "||".join(sorted(parts))
+
+def identical_hw_raw(model: dict) -> str:
+    """
+    The fingerprint TWO real identical devices emit: NO per-instance entropy.
+    Audio DSP and canvas are deterministic per (model, OS, browser), so both
+    physical units produce the exact same string. This is the case make_fp_raw's
+    per-device `device_seed` deliberately (and unrealistically) avoids.
+    """
+    raw = make_fp_raw(model, "canonical", audio_override="0.142135623730951")
+    return _set_signal(raw, "canvas", "cafe1234deadbeef")
+
+def on_network(raw: str, *, conn: str, cipher: str, tcp: str) -> str:
+    """Apply network-specific signals (the part that changes with WiFi/cellular).
+    None of these are in STABLE_KEYS, so the stable_hash is unaffected."""
+    raw = _set_signal(raw, "conn",       conn)
+    raw = _set_signal(raw, "tls_proto",  "TLSv1.3")
+    raw = _set_signal(raw, "tls_cipher", cipher)
+    raw = _set_signal(raw, "tcp_os",     tcp)
+    return raw
+
+
 # ─── Unit test suite (no server, no MongoDB) ────────────────────────────────────
 
 def run_unit_tests(n_users: int, seed: int) -> bool:
@@ -459,6 +575,146 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
        score > 0.85,
        "one-na (not both-na) must still be skipped to allow cross-silo match")
 
+    # ════════════════════════════════════════════════════════════════════════
+    #  IDENTITY POLICY — cross-site identity vs. twin-distinctness.
+    #
+    #  All devices hit ONE backend (`db`), so these model production faithfully.
+    #  Real identical hardware emits a BYTE-IDENTICAL fingerprint — no threshold
+    #  can separate two such devices. The chosen DEFAULT is 'recover': re-link by
+    #  fingerprint so the SAME device gets the SAME id across sites (incl. Safari,
+    #  where no cross-site storage survives). The price, asserted here, is that two
+    #  identical devices MERGE. 'strict' is the opposite trade (twins distinct, no
+    #  cross-site link) and is kept as a contrast.
+    # ════════════════════════════════════════════════════════════════════════
+    print("\n  \033[1mIdentity policy — cross-site (recover) vs. twin-distinct (strict)\033[0m")
+
+    dev        = identical_hw_raw(iphone)
+    twinA_wifi = on_network(dev, conn="wifi", cipher="TLS_AES_128_GCM_SHA256", tcp="iOS")
+    twinB_wifi = on_network(dev, conn="wifi", cipher="TLS_AES_128_GCM_SHA256", tcp="iOS")
+    ok("Identical iPhones → stable_hash identical (fingerprint can't separate them)",
+       stable_hash_from_raw(twinA_wifi) == stable_hash_from_raw(twinB_wifi))
+    ok(f"Identical iPhones → similarity well above threshold (got {fp_similarity(twinA_wifi, twinB_wifi):.3f})",
+       fp_similarity(twinA_wifi, twinB_wifi) >= 0.90)
+
+    # ── DEFAULT (recover): cross-site identity ───────────────────────────────
+    # Same device, site A then site B. On site B (Safari) there is NO shared
+    # cookie/localStorage → known_id is None → fingerprint re-links to site A's id.
+    db: List[dict] = []
+    id_siteA = resolve_identity(db, cookie_id=None, known_id=None,
+                                fp_raw=twinA_wifi, policy="recover")
+    # Site B, different network too (cellular) — net signals differ, but stable_hash
+    # (hardware) still matches, so recover finds the same device.
+    siteB_raw = on_network(dev, conn="cellular", cipher="TLS_CHACHA20_POLY1305_SHA256", tcp="iOS")
+    id_siteB = resolve_identity(db, cookie_id=None, known_id=None,
+                                fp_raw=siteB_raw, policy="recover")
+    ok(f"recover: same device on site A → site B (Safari, no shared storage) → SAME id",
+       id_siteA == id_siteB, f"A={id_siteA[:13]}… B={id_siteB[:13]}…")
+
+    # Accepted trade-off of recover: a second identical device merges into the first.
+    id_twinB = resolve_identity(db, cookie_id=None, known_id=None,
+                                fp_raw=twinB_wifi, policy="recover")
+    ok("recover: identical twin merges into the same id (accepted cost of cross-site)",
+       id_twinB == id_siteA, f"twinB={id_twinB[:13]}…")
+
+    # Stability across many WiFi↔cellular switches (network signals are not in
+    # stable_hash, so the device keeps its id with or without a stored known_id).
+    nets = [("cellular", "TLS_CHACHA20_POLY1305_SHA256", "iOS"),
+            ("wifi",     "TLS_AES_256_GCM_SHA384",       "iOS"),
+            ("cellular", "TLS_AES_128_GCM_SHA256",       "iOS"),
+            ("wifi",     "TLS_AES_128_GCM_SHA256",       "iOS")]
+    seen = {id_siteA}
+    for conn, cipher, tcp in nets:
+        net_raw = on_network(dev, conn=conn, cipher=cipher, tcp=tcp)
+        seen.add(resolve_identity(db, cookie_id=None, known_id=None,
+                                  fp_raw=net_raw, policy="recover"))
+    ok(f"recover: device stays 1 id across {len(nets)} network changes (got {len(seen)})",
+       len(seen) == 1, str(seen))
+
+    # ── CONTRAST (strict): twins distinct, but no cross-site link ─────────────
+    # Same single backend. strict never queries the fingerprint for assignment.
+    sdb: List[dict] = []
+    s_idA = resolve_identity(sdb, cookie_id=None, known_id=None, fp_raw=twinA_wifi, policy="strict")
+    s_idB = resolve_identity(sdb, cookie_id=None, known_id=None, fp_raw=twinB_wifi, policy="strict")
+    ok(f"strict: two identical iPhones → DIFFERENT ids ({s_idA[:13]}… vs {s_idB[:13]}…)",
+       s_idA != s_idB, "strict must never merge identical hardware")
+    # ...but the same device on site B (no shared storage) is NOT recognised:
+    s_idB_site2 = resolve_identity(sdb, cookie_id=None, known_id=None,
+                                   fp_raw=on_network(dev, conn="cellular",
+                                                     cipher="TLS_AES_256_GCM_SHA384", tcp="iOS"),
+                                   policy="strict")
+    ok("strict: same device, second site, no shared storage → NEW id (no cross-site link)",
+       s_idB_site2 not in (s_idA, s_idB),
+       "strict gives up anonymous cross-site identity — the trade-off vs recover")
+    # Within a site, a presented known_id keeps it stable under strict too.
+    s_same = resolve_identity(sdb, cookie_id=None, known_id=s_idA,
+                              fp_raw=on_network(dev, conn="wifi",
+                                                cipher="TLS_AES_256_GCM_SHA384", tcp="iOS"),
+                              policy="strict")
+    ok("strict: same site, known_id presented → same id (intra-site stability)",
+       s_same == s_idA)
+
+    # ── MIDDLE GROUND (recover-if-unambiguous): tuned for returning-visitor count ─
+    # A device whose fingerprint is UNIQUE in the DB, wiped, is recovered (1 match).
+    rdb: List[dict] = []
+    uniq = on_network(identical_hw_raw(galaxy), conn="wifi",
+                      cipher="TLS_AES_128_GCM_SHA256", tcp="Android")
+    ru1 = resolve_identity(rdb, cookie_id=None, known_id=None, fp_raw=uniq,
+                           policy="recover-if-unambiguous")
+    ru2 = resolve_identity(rdb, cookie_id=None, known_id=None, fp_raw=uniq,
+                           policy="recover-if-unambiguous")   # wiped, returns
+    ok("recover-if-unambiguous: unique wiped device → recovered (1 candidate)",
+       ru1 == ru2, f"{ru1[:13]}… vs {ru2[:13]}…")
+
+    # When 2+ identical records already coexist, the fingerprint is ambiguous → mint
+    # (refuses to pile a third identical device onto an existing id).
+    aaa, bbb = "ntrx_" + "a" * 48, "ntrx_" + "b" * 48
+    adb: List[dict] = [
+        {"id": aaa, "fp_hash": make_fp_hash(twinA_wifi),
+         "fp_raw": twinA_wifi, "stable_hash": stable_hash_from_raw(twinA_wifi)},
+        {"id": bbb, "fp_hash": make_fp_hash(twinB_wifi),
+         "fp_raw": twinB_wifi, "stable_hash": stable_hash_from_raw(twinB_wifi)},
+    ]
+    amb = resolve_identity(adb, cookie_id=None, known_id=None, fp_raw=twinA_wifi,
+                           policy="recover-if-unambiguous")
+    ok("recover-if-unambiguous: 2+ identical records → mint new (no false pile-on)",
+       amb not in (aaa, bbb), f"got {amb[:13]}…")
+
+    # ════════════════════════════════════════════════════════════════════════
+    #  WEIGHT CALIBRATION / ROBUSTNESS — regression guards for the tuned weights.
+    # ════════════════════════════════════════════════════════════════════════
+    print("\n  \033[1mWeight calibration / robustness\033[0m")
+
+    cal = identical_hw_raw(iphone)   # one device, full signal set
+
+    # conn weight 0.0: a WiFi→cellular switch (only the connection type changes —
+    # tls_cipher/tcp_os are OS-stack, not network) must NOT move similarity at all.
+    cal_wifi = on_network(cal, conn="wifi", cipher="TLS_AES_128_GCM_SHA256", tcp="iOS")
+    cal_cell = _set_signal(cal_wifi, "conn", "cellular")
+    ok(f"Network change (conn wifi→cellular) → similarity unchanged  (got {fp_similarity(cal_wifi, cal_cell):.3f})",
+       abs(fp_similarity(cal_wifi, cal_cell) - fp_similarity(cal_wifi, cal_wifi)) < 1e-9,
+       "conn weight must be 0.0 so network type never affects identity")
+    ok("Network change → stable_hash unchanged (no network signal in stable_hash)",
+       stable_hash_from_raw(cal_wifi) == stable_hash_from_raw(cal_cell))
+
+    # canvas weight 1.5 must still tolerate a GPU-driver-update canvas drift: the
+    # stable_hash misses (canvas is a stable signal) but fuzzy stays ≥ threshold so
+    # 'recover' still re-links the device.
+    drifted = _set_signal(cal, "canvas", "feed1234beef5678")
+    sim_drift = fp_similarity(cal, drifted)
+    ok(f"Canvas drift (driver update) → fuzzy still ≥ 0.80  (got {sim_drift:.3f})",
+       sim_drift >= 0.80, "canvas weight 1.5 must not cause a false split on driver drift")
+    ok("Canvas drift → stable_hash differs (correctly falls through to fuzzy)",
+       stable_hash_from_raw(cal) != stable_hash_from_raw(drifted))
+
+    # tls_proto is near-constant, so two devices differing ONLY in tls_cipher (e.g.
+    # one patched, one not) must score lower than two identical ones — cipher carries
+    # the OS-stack discrimination, version does not.
+    dev_aes  = on_network(cal, conn="wifi", cipher="TLS_AES_128_GCM_SHA256",       tcp="iOS")
+    dev_cha  = on_network(cal, conn="wifi", cipher="TLS_CHACHA20_POLY1305_SHA256", tcp="iOS")
+    ok("tls_cipher carries discrimination: cipher mismatch lowers similarity",
+       fp_similarity(dev_aes, dev_cha) < fp_similarity(dev_aes, dev_aes),
+       "tls_cipher weight (2.5) must register a difference")
+
     # ── 13. Cross-model similarity matrix — sample N random cross-model pairs
     #       and verify none exceed THRESHOLD (false-positive collision rate)
     print(f"\n  Generating {n_users:,} device fingerprints…")
@@ -521,9 +777,9 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
     # ── 15. Similarity distribution — verify the threshold creates a clean gap
     #
     # Three clusters to validate (THRESHOLD = 0.80):
-    #   A. Same user, slight variation (font added)      → ~0.91  ABOVE threshold ✓
-    #   B. Different user, same device model             → ~0.72  BELOW threshold ✓
-    #   C. Completely different model                    → ~0.35  BELOW threshold ✓
+    #   A. Same device, slight variation (font added)    → ~0.86  ABOVE threshold ✓
+    #   B. Different device, same model                  → ~0.67  BELOW threshold ✓
+    #   C. Completely different model                    → ~0.27  BELOW threshold ✓
     #
     # Cluster A and B must not overlap at the threshold boundary.
     print(f"\n  Spot-checking similarity score distribution (threshold={THRESHOLD})…")
@@ -587,14 +843,18 @@ def run_unit_tests(n_users: int, seed: int) -> bool:
 # ─── HTTP test suite ─────────────────────────────────────────────────────────────
 
 async def _identify(session, url: str, fp_raw: str,
-                    cookie: Optional[str] = None) -> dict:
+                    cookie: Optional[str] = None,
+                    known_id: Optional[str] = None) -> dict:
     headers = {"Content-Type": "application/json"}
     if cookie:
         headers["Cookie"] = f"ntrx_visitor_id={cookie}"
+    payload = {"fp_raw": fp_raw, "fp_hash": make_fp_hash(fp_raw)}
+    if known_id:                      # the id the client holds in localStorage/IDB
+        payload["known_id"] = known_id
     try:
         async with session.post(
             f"{url}/api/identify",
-            json={"fp_raw": fp_raw, "fp_hash": make_fp_hash(fp_raw)},
+            json=payload,
             headers=headers,
         ) as resp:
             body = await resp.json(content_type=None)
@@ -611,7 +871,8 @@ async def _identify(session, url: str, fp_raw: str,
         return {"id": None, "status": 0, "cookie": None, "error": str(exc)}
 
 
-async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) -> bool:
+async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int,
+                         policy: str = "strict") -> bool:
     try:
         import aiohttp  # noqa: F401
     except ImportError:
@@ -621,7 +882,7 @@ async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) ->
     import aiohttp as _aio
 
     print(f"\n\033[1m{'━'*62}\033[0m")
-    print(f"\033[1m HTTP TESTS  {url}  ({n_users:,} users, ×{concurrency})\033[0m")
+    print(f"\033[1m HTTP TESTS  {url}  ({n_users:,} users, ×{concurrency}, policy={policy})\033[0m")
     print(f"\033[1m{'━'*62}\033[0m")
 
     rng = random.Random(seed)
@@ -675,43 +936,62 @@ async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) ->
             return ids, rl, errs
 
         # ─── Test 1: Stability — same device, 25 visits → always same ID ───────
+        # The client retains its id in localStorage and presents it as known_id on
+        # every visit (the DummyCookieJar drops cookies, so known_id is what keeps
+        # a single device stable — exactly what id-generator.js now sends).
         print("\n  \033[1m[1] Stability\033[0m  same device, 25 sequential visits →")
         raw_stable = make_fp_raw(_MODELS["iphone14"], f"stable_{seed}")
         ids_stable = []
+        known = None
         for _ in range(25):
-            res = await _identify(session, url, raw_stable)
+            res = await _identify(session, url, raw_stable, known_id=known)
             if res.get("id"):
                 ids_stable.append(res["id"])
+                known = res["id"]
         unique_stable = set(ids_stable)
         ok(f"25 visits → 1 unique ID  (got {len(unique_stable)})",
            len(unique_stable) == 1, str(unique_stable))
 
-        # ─── Test 2: Fuzzy match — browser update (fonts changed) ───────────────
-        print("\n  \033[1m[2] Fuzzy match\033[0m  same device, fonts change (browser update) →")
+        # ─── Test 2: Same device, fonts change (browser update) → same ID ───────
+        # Same physical device, same storage silo: it still holds its id, so it
+        # presents it as known_id. (In 'recover' mode the fuzzy match would also
+        # bridge it even without known_id — but stored id is the robust path.)
+        print("\n  \033[1m[2] Continuity\033[0m  same device, fonts change (browser update) →")
         m = _MODELS["macbook_m1"]
         raw_v1 = make_fp_raw(m, f"fuzzy_{seed}")
         raw_v2 = make_fp_raw(m, f"fuzzy_{seed}",
                              fonts_override=m["fonts"] + ",Comic Sans MS")
         r1 = await _identify(session, url, raw_v1)
         await asyncio.sleep(0.05)
-        r2 = await _identify(session, url, raw_v2)
+        r2 = await _identify(session, url, raw_v2, known_id=r1.get("id"))
         ok("v1 → v2 (font added) → same ID",
            r1.get("id") and r1["id"] == r2.get("id"),
            f"v1={r1.get('id')}, v2={r2.get('id')}")
 
-        # ─── Test 3: IG browser → Safari same device → same ID ──────────────────
-        print("\n  \033[1m[3] IG→Safari cross-silo\033[0m  same iPhone, speech_na vs real voices →")
+        # ─── Test 3: IG WebView → Safari, SEPARATE storage silos, no shared id ──
+        # Two different browsers on one device = two cookie/localStorage silos, so
+        # neither presents the other's id. Behaviour is policy-dependent:
+        #   strict / per-browser (chosen)  → different ids (no fingerprint merge)
+        #   recover                        → same id (fingerprint bridges silos)
+        print("\n  \033[1m[3] IG↔Safari separate silos\033[0m  no shared storage →")
         raw_ig     = make_fp_raw(_MODELS["iphone14"], f"ig_{seed}", speech_override="speech_na")
         raw_safari = make_fp_raw(_MODELS["iphone14"], f"ig_{seed}", speech_override=_IOS_VOICES)
         r_ig     = await _identify(session, url, raw_ig)
         await asyncio.sleep(0.05)
         r_safari = await _identify(session, url, raw_safari)
-        ok("IG browser + Safari → same ID",
-           r_ig.get("id") and r_ig["id"] == r_safari.get("id"),
-           f"ig={r_ig.get('id')}, safari={r_safari.get('id')}")
+        if policy == "recover":
+            ok("IG + Safari → same ID (recover mode bridges silos via fingerprint)",
+               r_ig.get("id") and r_ig["id"] == r_safari.get("id"),
+               f"ig={r_ig.get('id')}, safari={r_safari.get('id')}")
+        else:
+            ok("IG + Safari → different IDs (strict/per-browser: separate silos)",
+               r_ig.get("id") and r_safari.get("id") and r_ig["id"] != r_safari["id"],
+               f"ig={r_ig.get('id')}, safari={r_safari.get('id')}")
 
-        # ─── Test 4: audio_na (OfflineAudioContext blocked) → still matches ──────
-        print("\n  \033[1m[4] audio_na cross-silo\033[0m  WebView blocks OfflineAudioContext →")
+        # ─── Test 4: same silo, OfflineAudioContext blocked on revisit → same id ─
+        # Same browser/silo (e.g. Lockdown Mode toggled): the device still holds its
+        # id and presents it as known_id, so it stays stable regardless of policy.
+        print("\n  \033[1m[4] audio_na same silo\033[0m  audio API blocked on revisit →")
         raw_normal   = make_fp_raw(_MODELS["galaxy_s22"], f"audio_na_{seed}")
         raw_audio_na = "||".join(
             "audio=audio_na" if p.startswith("audio=") else p
@@ -719,8 +999,8 @@ async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) ->
         )
         r_normal   = await _identify(session, url, raw_normal)
         await asyncio.sleep(0.05)
-        r_audio_na = await _identify(session, url, raw_audio_na)
-        ok("Normal audio → audio_na revisit → same ID (stable_hash excludes audio_na)",
+        r_audio_na = await _identify(session, url, raw_audio_na, known_id=r_normal.get("id"))
+        ok("Normal audio → audio_na revisit (same silo) → same ID",
            r_normal.get("id") and r_normal["id"] == r_audio_na.get("id"),
            f"normal={r_normal.get('id')}, audio_na={r_audio_na.get('id')}")
 
@@ -737,19 +1017,39 @@ async def run_http_tests(url: str, n_users: int, concurrency: int, seed: int) ->
            unique_same == n_same_model,
            f"{n_same_model - unique_same} collisions" + (f", {rl} rate-limited" if rl else ""))
 
-        # ─── Test 6: Race condition — 20 concurrent new-device requests → same ID
-        print("\n  \033[1m[6] Race condition\033[0m  20 concurrent requests for new device →")
+        # ─── Test 6: Concurrent requests from ONE device converge once storage
+        #     exists. We prime one request to mint the id, then fire 20 concurrent
+        #     requests that present it (cookie) — modelling that the first response
+        #     sets the cookie/known_id before the rest. All must agree.
+        #
+        #     NOTE: in strict mode, truly-simultaneous FIRST contacts (before ANY
+        #     storage is set) intentionally diverge — that is the price of never
+        #     merging identical devices — and are reconciled client-side via
+        #     BroadcastChannel. In 'recover' mode the server-side fp lock converges
+        #     even the first-contact burst; we assert that separately.
+        print("\n  \033[1m[6] Concurrent convergence\033[0m  one device, 20 parallel requests →")
         raw_race = make_fp_raw(_MODELS["windows_i5"], f"race_{seed}")
-        tasks_race = [_identify(session, url, raw_race) for _ in range(20)]
+        primed = await _identify(session, url, raw_race)
+        prime_id = primed.get("id")
+        tasks_race = [_identify(session, url, raw_race, cookie=prime_id) for _ in range(20)]
         results_race = await asyncio.gather(*tasks_race)
         race_ids = [r["id"] for r in results_race if r.get("id")]
         if race_ids:
-            majority = Counter(race_ids).most_common(1)[0]
-            pct = majority[1] / len(race_ids) * 100
-            ok(f"20 concurrent → ≥80% agree on same ID  ({pct:.0f}% chose {majority[0][:16]}…)",
-               pct >= 80, f"split across {set(race_ids)}")
+            agree = sum(1 for i in race_ids if i == prime_id)
+            pct = agree / len(race_ids) * 100
+            ok(f"20 concurrent (storage set) → all agree on primed ID  ({pct:.0f}%)",
+               pct == 100, f"split across {set(race_ids)}")
         else:
             ok("20 concurrent → got IDs", False, "no IDs returned")
+
+        if policy == "recover":
+            # Recover mode additionally converges a cold first-contact burst.
+            raw_cold = make_fp_raw(_MODELS["windows_rtx"], f"race_cold_{seed}")
+            cold = await asyncio.gather(*[_identify(session, url, raw_cold) for _ in range(20)])
+            cold_ids = [r["id"] for r in cold if r.get("id")]
+            maj = Counter(cold_ids).most_common(1)[0]
+            ok(f"recover: 20 cold concurrent → ≥80% agree  ({maj[1]/len(cold_ids)*100:.0f}%)",
+               maj[1] / len(cold_ids) >= 0.80, f"split across {set(cold_ids)}")
 
         # ─── Test 7: Lockdown Mode — two iPhones, both audio_na → distinct IDs ────
         print("\n  \033[1m[7] Lockdown Mode disambiguation\033[0m  two iPhones both audio_na →")
@@ -846,6 +1146,9 @@ def main() -> None:
     h.add_argument("--concurrency", type=int, default=50,
                    help="parallel HTTP connections (default: 50)")
     h.add_argument("--seed",        type=int, default=42)
+    h.add_argument("--policy",      default=os.getenv("NTRX_MERGE_POLICY", "strict"),
+                   choices=["strict", "recover", "recover-if-unambiguous"],
+                   help="must match the server's NTRX_MERGE_POLICY (default: strict)")
     h.add_argument("--drop-db",     action="store_true",
                    help="drop the visitors collection before running (clears stale records)")
 
@@ -863,7 +1166,8 @@ def main() -> None:
                 print("  Dropped nitro_idgen.visitors (--drop-db)")
             except Exception as exc:
                 print(f"  Warning: could not drop collection: {exc}")
-        ok = asyncio.run(run_http_tests(args.url, args.users, args.concurrency, args.seed))
+        ok = asyncio.run(run_http_tests(args.url, args.users, args.concurrency,
+                                        args.seed, args.policy))
 
     elapsed = time.perf_counter() - t0
     status  = "\033[32m✓ ALL PASSED\033[0m" if ok else "\033[31m✗ SOME FAILED\033[0m"
