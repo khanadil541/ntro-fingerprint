@@ -1,0 +1,15 @@
+{
+  "name": "ntrx-id-generator-server",
+  "version": "1.0.0",
+  "description": "Cross-site user identity server for Hackathon 2026",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
