@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<!--
+  Local dev test — mirrors testcase.html exactly but points to localhost.
+  Run `node server/server.js` first, then open this file via:
+    http://localhost:3000/test-local.html   (or any other local server)
+-->
+<head>
+    <script type="text/javascript" src="//localhost:3000/id-generator.js"></script>
+
+    <script>
+        iDx.config = {
+            /* reserved for future config */
+        }
+
+        window.addEventListener("DOMContentLoaded", () => {
+            console.log("DOM is fully loaded! Going to aquire ID.");
+            iDx.onIdAquired = function (ident) {
+                const element = document.getElementById("identifier");
+                element.innerHTML = "Id from id-generator = " + ident.toString();
+            }
+        });
+    </script>
+</head>
+
+<body>
+    <h1 id="identifier">Aquiring ID...</h1>
+</body>
