@@ -59,11 +59,18 @@ P0F_QUERY_MAGIC = 0x50304601
 P0F_RESP_MAGIC  = 0x50304602
 P0F_STATUS_OK   = 0x10
 
+# Set NTRX_TEST_MODE=1 to lift the rate limit for load testing.
+# NEVER set this on a public-facing server.
+_TEST_MODE = os.getenv("NTRX_TEST_MODE", "0") == "1"
+
 PREFIX     = "ntrx_"
 COOKIE_KEY = "ntrx_visitor_id"
 ETAG_KEY   = "ntrx_etag_id"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 10   # 10 years
-SIMILARITY_THRESHOLD = 0.72   # 72% match — raised because TLS signals add weight
+SIMILARITY_THRESHOLD = 0.80   # 80% match — creates clean separation between:
+                               #   same user, slight variation  (fonts added, etc.) → ~0.91
+                               #   different user, same model   (same iPhone model)  → ~0.72
+                               # 0.72 was too low: same-model pairs scored ~0.74 → false positive
 # Signals unlikely to change between sessions — used for fast indexed lookup.
 # screen: device model fingerprint (390×844×3 = iPhone 14, unique per model).
 # math:   CPU arithmetic precision — same CPU → same float results.
@@ -313,14 +320,17 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     a = parse(fp_raw_a)
     b = parse(fp_raw_b)
 
-    # Weight stable hardware/OS signals higher than soft browser signals
+    # Weight stable hardware/OS signals higher than soft browser signals.
+    # IMPORTANT: more-specific prefixes must come BEFORE less-specific ones.
+    # "webgl2" must precede "webgl" or "webgl2".startswith("webgl") would
+    # match the wrong entry and give webgl2 a weight of 3.0 instead of 1.5.
     weights = {
+        "webgl2":  1.5,   # WebGL2 shader precision format — GPU driver level (before "webgl"!)
         "webgl":   3.0,   # GPU renderer + extension list — most stable hardware signal
         "audio":   2.5,   # DSP hardware differences
         "hw":      2.0,   # CPU cores, device memory
         "tls":     2.5,   # OS TLS stack (tls_proto, tls_cipher)
         "tcp":     2.0,   # OS TCP stack via p0f (tcp_os)
-        "webgl2":  1.5,   # WebGL2 shader precision format — GPU driver level
         "fonts":   1.5,   # Installed font list
         "screen":  1.5,   # Resolution + DPR
         "kbd":     1.0,   # Keyboard layout map — OS language pack
@@ -579,7 +589,7 @@ def iframe():
 
 # ── Layer 4: JS Fingerprint API ─────────────────────────────────────────────────
 @app.route("/api/identify", methods=["POST"])
-@limiter.limit("60 per minute; 500 per hour")
+@limiter.limit("10000 per minute" if _TEST_MODE else "60 per minute; 500 per hour")
 def identify():
     data    = request.get_json(silent=True) or {}
     fp_raw  = data.get("fp_raw", "")
