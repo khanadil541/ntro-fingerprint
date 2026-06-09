@@ -19,6 +19,9 @@ import uuid
 import time
 import hashlib
 import logging
+import struct
+import socket as _socket
+import ipaddress
 from dotenv import load_dotenv
 from flask import (
     Flask, request, redirect, make_response,
@@ -36,11 +39,20 @@ APP_PORT   = int(os.getenv("APP_PORT", 10100))
 PUBLIC_URL = os.getenv("PUBLIC_URL", "")
 MONGO_URI  = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB   = os.getenv("MONGO_DB", "nitro_idgen")
+# p0f passive TCP fingerprinting daemon socket
+# Run before starting gunicorn: p0f -i eth0 -s /tmp/p0f.sock -d -u www-data
+P0F_SOCKET      = os.getenv("P0F_SOCKET", "/tmp/p0f.sock")
+P0F_QUERY_MAGIC = 0x50304601
+P0F_RESP_MAGIC  = 0x50304602
+P0F_STATUS_OK   = 0x10
+
 PREFIX     = "ntrx_"
 COOKIE_KEY = "ntrx_visitor_id"
 ETAG_KEY   = "ntrx_etag_id"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 10   # 10 years
-SIMILARITY_THRESHOLD = 0.60   # 60% component match → same device
+SIMILARITY_THRESHOLD = 0.72   # 72% match — raised because TLS signals add weight
+# Signals unlikely to change between sessions — used for fast indexed lookup
+STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -63,6 +75,8 @@ def get_db():
 def init_db():
     col = get_db().visitors
     col.create_index("fp_hash")
+    col.create_index("stable_hash")      # fast lookup by stable hardware signals
+    col.create_index("webgl_renderer")   # scopes fuzzy scan to same GPU — avoids full-collection scan
     col.create_index("etag")
     col.create_index([("updated_at", DESCENDING)])
     log.info("MongoDB initialised: %s / %s", MONGO_URI, MONGO_DB)
@@ -72,6 +86,103 @@ init_db()
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 def new_id() -> str:
     return PREFIX + uuid.uuid4().hex + uuid.uuid4().hex[:16]   # ntrx_ + 48 hex chars
+
+def extract_net_signals() -> str:
+    """
+    Server-side signals folded into the fingerprint hash.
+    All are OS/browser-level — none change when the user switches WiFi, mobile, or VPN.
+
+    TLS signals ($ssl_protocol, $ssl_cipher): set by the OS TLS library, not the network.
+    TCP OS fingerprint (p0f): set by the OS TCP stack — same principle as DHCP option
+      fingerprinting your senior mentioned, just at Layer 4 where the server can see it.
+    Accept headers: browser-level, stable.
+    """
+    parts = [
+        "tls_proto="  + request.headers.get("X-TLS-Proto", ""),
+        "tls_cipher="  + request.headers.get("X-TLS-Cipher", ""),
+        "http2="       + request.headers.get("X-HTTP2", ""),
+        "accept_lang=" + request.headers.get("Accept-Language", ""),
+        "accept_enc="  + request.headers.get("Accept-Encoding", ""),
+    ]
+
+    # TCP fingerprint via p0f — needs client source port forwarded by nginx (X-Real-Port)
+    client_ip        = request.remote_addr or ""
+    client_port_hdr  = request.headers.get("X-Real-Port", "")
+    if client_ip and client_port_hdr.isdigit():
+        tcp_fp = query_p0f(client_ip, int(client_port_hdr))
+        if tcp_fp:
+            parts.append("tcp_os=" + tcp_fp)
+
+    return "||".join(p for p in parts if not p.endswith("="))
+
+def stable_hash_from_raw(fp_raw: str) -> str | None:
+    """
+    Hash computed from only the hardware-stable signals (webgl, audio, hw, fonts, canvas).
+    Used as an indexed fast-lookup key — avoids full-collection scans for returning visitors.
+    """
+    parts = {}
+    for chunk in fp_raw.split("||"):
+        if "=" in chunk:
+            k, _, v = chunk.partition("=")
+            parts[k.strip()] = v.strip()
+    stable = {k: v for k, v in parts.items() if k in STABLE_KEYS}
+    if not stable:
+        return None
+    raw = "||".join(f"{k}={stable[k]}" for k in sorted(stable))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+def query_p0f(client_ip: str, client_port: int) -> str | None:
+    """
+    Query the local p0f daemon via Unix socket for the TCP fingerprint of this connection.
+
+    p0f captures the client's TCP SYN packet (TTL, window size, MSS, TCP options order)
+    and maps it to an OS name + version. This fingerprint is:
+      - Determined by the OS TCP stack — same as DHCP option fingerprinting, just at L4
+      - Stable across WiFi / mobile / VPN changes (not network-dependent)
+      - Invisible to the webpage — happens before any JS runs
+
+    Wire format (p0f3 API, all little-endian):
+      Query  23 bytes: magic(4) addr_type(1) addr(16) src_port(2)
+      Response 232 bytes: magic(4) status(4) timestamps/counts(28) distance(2)
+                          bad_sw(1) match_q(1) os_name(32) os_flavor(32)
+                          http_name(32) http_flavor(32) link_type(32) language(32)
+
+    Returns "OsName|OsFlavor" (e.g. "Windows|10", "Mac OS X|10.15") or None.
+    100 ms timeout — never blocks a response if p0f is down.
+    """
+    try:
+        addr  = ipaddress.ip_address(client_ip)
+        # IPv4 packed to 4 bytes, zero-padded to 16; IPv6 is already 16 bytes
+        addr_bytes = addr.packed + b'\x00' * (16 - len(addr.packed))
+        addr_type  = 4 if addr.version == 4 else 6
+
+        query = struct.pack('<IB16sH', P0F_QUERY_MAGIC, addr_type, addr_bytes, client_port)
+
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        sock.settimeout(0.1)
+        sock.connect(P0F_SOCKET)
+        sock.sendall(query)
+        resp = sock.recv(232)
+        sock.close()
+
+        if len(resp) < 232:
+            return None
+
+        # Unpack: 9×uint32 + int16 + 2×uint8 + 6×32-char strings = 232 bytes
+        fields = struct.unpack_from('<IIIIIIIIIhBB32s32s32s32s32s32s', resp)
+        if fields[0] != P0F_RESP_MAGIC or fields[1] != P0F_STATUS_OK:
+            return None
+
+        os_name   = fields[12].rstrip(b'\x00').decode('ascii', errors='replace').strip()
+        os_flavor = fields[13].rstrip(b'\x00').decode('ascii', errors='replace').strip()
+
+        if not os_name:
+            return None
+        return f"{os_name}|{os_flavor}" if os_flavor else os_name
+
+    except Exception:
+        # p0f not running, timed out, or no match — degrade silently
+        return None
 
 def set_id_cookie(resp: Response, visitor_id: str):
     """Server-set cookie — bypasses Safari ITP 7-day JS cookie cap."""
@@ -107,17 +218,21 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     a = parse(fp_raw_a)
     b = parse(fp_raw_b)
 
-    # Weight stable hardware signals higher
+    # Weight stable hardware/OS signals higher than soft browser signals
     weights = {
-        "webgl":   3.0,
-        "audio":   2.5,
-        "screen":  1.5,
-        "hw":      2.0,
-        "fonts":   1.5,
-        "tz":      1.0,
-        "canvas":  1.0,
+        "webgl":   3.0,   # GPU renderer — most stable hardware signal
+        "audio":   2.5,   # DSP hardware differences
+        "hw":      2.0,   # CPU cores, device memory
+        "tls":     2.5,   # OS TLS stack (tls_proto, tls_cipher)
+        "tcp":     2.0,   # OS TCP stack via p0f (tcp_os)
+        "fonts":   1.5,   # Installed font list
+        "screen":  1.5,   # Resolution + DPR
+        "tz":      1.0,   # Timezone
+        "canvas":  1.0,   # GPU rendering (can change with driver update)
+        "accept":  0.4,   # Accept-Language / Accept-Encoding
         "css":     0.5,
         "nav":     0.5,
+        "http2":   0.3,
     }
 
     total_weight = 0.0
@@ -133,24 +248,37 @@ def fp_similarity(fp_raw_a: str, fp_raw_b: str) -> float:
     return matched_weight / total_weight if total_weight else 0.0
 
 def find_by_fingerprint(fp_hash: str, fp_raw: str) -> str | None:
-    """Exact hash match first, then fuzzy component match."""
+    """Exact hash → stable_hash (indexed) → fuzzy scan fallback."""
     col = get_db().visitors
 
-    # 1. Exact hash
+    # 1. Exact hash — same device, nothing changed
     doc = col.find_one({"fp_hash": fp_hash}, {"_id": 1})
     if doc:
         return doc["_id"]
 
-    # 2. Fuzzy match — compare against recent 500 records
-    best_score = 0.0
-    best_id = None
-    for d in col.find({}, {"_id": 1, "fp_raw": 1}, sort=[("updated_at", DESCENDING)], limit=500):
+    # 2. Stable-hash lookup — fast indexed query on webgl+audio+hw+fonts+canvas.
+    #    Catches the common case: browser updated (UA/canvas changed) but GPU/audio same.
+    s_hash = stable_hash_from_raw(fp_raw)
+    if s_hash:
+        doc = col.find_one({"stable_hash": s_hash}, {"_id": 1})
+        if doc:
+            log.info("Stable-hash match id=%s", doc["_id"])
+            return doc["_id"]
+
+    # 3. Fuzzy scan — last resort for partial signal changes (font install, resolution change).
+    #    Scanned against ALL documents sharing the same WebGL renderer to avoid full-collection scan.
+    webgl_val = next(
+        (chunk.partition("=")[2] for chunk in fp_raw.split("||") if chunk.startswith("webgl=")),
+        None,
+    )
+    query = {"webgl_renderer": webgl_val} if webgl_val else {}
+    best_score, best_id = 0.0, None
+    for d in col.find(query, {"_id": 1, "fp_raw": 1}, limit=2000):
         if not d.get("fp_raw"):
             continue
         score = fp_similarity(fp_raw, d["fp_raw"])
         if score > best_score:
-            best_score = score
-            best_id = d["_id"]
+            best_score, best_id = score, d["_id"]
 
     if best_score >= SIMILARITY_THRESHOLD:
         log.info("Fuzzy match score=%.2f id=%s", best_score, best_id)
@@ -162,10 +290,23 @@ def upsert_visitor(visitor_id: str, fp_hash: str, fp_raw: str, etag: str = None)
     now = int(time.time())
     ua  = request.headers.get("User-Agent", "")
     ip  = request.remote_addr or ""
+    s_hash = stable_hash_from_raw(fp_raw)
+    webgl_val = next(
+        (chunk.partition("=")[2] for chunk in fp_raw.split("||") if chunk.startswith("webgl=")),
+        None,
+    )
+    set_fields = {
+        "fp_hash": fp_hash, "fp_raw": fp_raw,
+        "updated_at": now, "ua": ua, "ip": ip,
+    }
+    if s_hash:
+        set_fields["stable_hash"] = s_hash
+    if webgl_val:
+        set_fields["webgl_renderer"] = webgl_val
     get_db().visitors.update_one(
         {"_id": visitor_id},
         {
-            "$set":         {"fp_hash": fp_hash, "fp_raw": fp_raw, "updated_at": now, "ua": ua, "ip": ip},
+            "$set":         set_fields,
             "$setOnInsert": {"created_at": now, "etag": etag},
         },
         upsert=True,
@@ -288,11 +429,16 @@ def identify():
     fp_hash = data.get("fp_hash", "")
 
     if not fp_raw and not fp_hash:
-
         return jsonify({"error": "missing fingerprint"}), 400
 
-    # If client sent raw components, compute hash server-side too
-    if fp_raw and not fp_hash:
+    # Fold in server-side TLS/network signals — these can't be spoofed by the page
+    # and are stable across WiFi changes (OS TLS stack, not network-dependent)
+    net = extract_net_signals()
+    if net and fp_raw:
+        fp_raw = fp_raw + "||" + net
+
+    # Compute hash server-side from the enriched raw string
+    if fp_raw:
         fp_hash = hashlib.sha256(fp_raw.encode()).hexdigest()
 
     # Priority: existing cookie > fingerprint match > new ID

@@ -332,15 +332,6 @@
     ].join("|");
   }
 
-  /* Connection info */
-  function connectionFp() {
-    try {
-      var c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-      if (!c) return "conn_na";
-      return [c.effectiveType || "", c.downlink || "", c.rtt || ""].join("|");
-    } catch (_) { return "conn_na"; }
-  }
-
   /* Collect all signals into a raw key=value string */
   function collectFp(cb) {
     var signals = {
@@ -367,7 +358,6 @@
       webgl:   webglFp(),
       canvas:  canvasFp(),
       fonts:   fontFp(),
-      conn:    connectionFp(),
     };
 
     // Browser-specific extras

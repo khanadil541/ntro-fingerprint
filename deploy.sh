@@ -7,7 +7,7 @@ DOMAIN=${1:-"localhost"}
 
 echo "==> Installing system deps"
 sudo apt-get update -y
-sudo apt-get install -y python3 python3-pip python3-venv nginx certbot python3-certbot-nginx
+sudo apt-get install -y python3 python3-pip python3-venv nginx certbot python3-certbot-nginx p0f
 
 echo "==> Setting up Python venv"
 python3 -m venv venv
@@ -25,6 +25,17 @@ echo "==> SSL certificate (skip if using IP / already have cert)"
 
 echo "==> Patching SERVER in id-generator.js"
 sed -i "s|YOUR_SERVER_DOMAIN|$DOMAIN|g" static/id-generator.js
+
+echo "==> Starting p0f (passive TCP fingerprinter)"
+# p0f captures TCP SYN packets on the ingress interface and exposes OS fingerprints
+# via Unix socket. Must start BEFORE gunicorn so it catches all connections.
+# -i eth0   : listen on main interface (change to ens5 on AWS, eth0 on GCP/DO)
+# -s        : Unix socket path Flask queries
+# -d        : daemonize
+# -u        : drop privileges after binding
+sudo pkill p0f 2>/dev/null || true
+sudo p0f -i eth0 -s /tmp/p0f.sock -d -u www-data
+sudo chmod 660 /tmp/p0f.sock
 
 echo "==> Starting gunicorn"
 pkill gunicorn || true
