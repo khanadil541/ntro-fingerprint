@@ -33,6 +33,23 @@
   var isFirefox = /Firefox|FxiOS/i.test(ua);
   var isInApp   = isIGBrowser || /FBAN|FBAV|Twitter|LinkedInApp/i.test(ua);
 
+  // True when the script is embedded on a site OTHER than the identity server.
+  // e.g. script from yourserver.com loaded on shop1.myshopify.com → cross-origin.
+  //
+  // Cross-origin breaks two layers:
+  //   ETag pixel:  Chrome 86+ partitions HTTP cache by top-level site.
+  //                The ETag cached on yourserver.com is invisible from myshopify.com.
+  //                Pixel always creates a NEW random ID → wrong ID emitted.
+  //   Cookies:     Third-party cookie blocking means the server can't read the
+  //                visitor cookie from a cross-origin pixel/fetch request.
+  //
+  // Fix: skip the pixel entirely for cross-origin pages.
+  // Use iframe (reads server first-party cookie) → fingerprint API → sync redirect.
+  var isCrossOrigin = (function () {
+    try { return new URL(SERVER).hostname !== location.hostname; }
+    catch (_) { return false; }
+  })();
+
   /* ── Local storage helpers ────────────────────────────────────────────── */
   function localSave(id) {
     try { localStorage.setItem(STORE_KEY, id); }   catch (_) {}
@@ -542,15 +559,21 @@
         return;
       }
 
-      /* Step 4 — ETag pixel */
-      tryPixelEtag(function (etagId) {
-        if (etagId) {
-          emit(etagId);
-          collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
-          return;
-        }
-
-        /* Step 5 — iframe postMessage */
+      if (isCrossOrigin) {
+        /* ── Cross-origin path (script on Shopify, etc.) ───────────────────
+         *
+         * DO NOT use the ETag pixel here. Chrome 86+ partitions the HTTP
+         * cache by top-level site, so the ETag stored on yourserver.com is
+         * invisible from shop1.myshopify.com. The pixel would create a new
+         * random ID every time → wrong ID emitted on every cross-origin page.
+         *
+         * Order:
+         *  1. iframe → reads server first-party cookie cross-site (works while
+         *     third-party cookies are still allowed)
+         *  2. Fingerprint API → always works, returns canonical ID for device
+         *  3. Sync redirect → navigation-based, survives full cookie block
+         *  4. Local fallback → in-app browsers that block all of the above
+         * ─────────────────────────────────────────────────────────────────── */
         tryIframe(function (iframeId) {
           if (iframeId) {
             emit(iframeId);
@@ -558,24 +581,47 @@
             return;
           }
 
-          /* Step 6 — JS fingerprint → API */
           collectFp(function (raw, hash) {
             callApi(raw, hash, function (apiId) {
-              if (apiId) {
-                emit(apiId);
-                return;
-              }
-
-              /* Step 7 — Sync redirect (sets server-side cookie, comes back with ID in URL) */
+              if (apiId) { emit(apiId); return; }
               if (!doSyncRedirect()) {
-                // In-app browser / iframe — emit local-only fallback
-                var fbId = PREFIX + hash + murmurhash3(hash);
-                emit(fbId);
+                emit(PREFIX + hash + murmurhash3(hash));
               }
             });
           });
         });
-      });
+
+      } else {
+        /* ── Same-origin path (yourserver.com/test, etc.) ──────────────────
+         *
+         * ETag pixel works normally here — same top-level site means the
+         * HTTP cache key matches and the ETag is found.
+         * ─────────────────────────────────────────────────────────────────── */
+        tryPixelEtag(function (etagId) {
+          if (etagId) {
+            emit(etagId);
+            collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
+            return;
+          }
+
+          tryIframe(function (iframeId) {
+            if (iframeId) {
+              emit(iframeId);
+              collectFp(function (raw, hash) { callApi(raw, hash, reconcile); });
+              return;
+            }
+
+            collectFp(function (raw, hash) {
+              callApi(raw, hash, function (apiId) {
+                if (apiId) { emit(apiId); return; }
+                if (!doSyncRedirect()) {
+                  emit(PREFIX + hash + murmurhash3(hash));
+                }
+              });
+            });
+          });
+        });
+      }
     });
   }
 
