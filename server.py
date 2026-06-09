@@ -77,7 +77,11 @@ SIMILARITY_THRESHOLD = 0.80   # 80% match — creates clean separation between:
 # screen: device model fingerprint (390×844×3 = iPhone 14, unique per model).
 # math:   CPU arithmetic precision — same CPU → same float results.
 # wgs:    GPU shader precision via GLSL sin/cos/tan — same GPU+driver → same pixel.
-STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas", "screen", "math", "wgs"}
+# kbd:    Keyboard layout map (desktop Chrome/Firefox only; kbd_na on mobile/Safari →
+#         excluded from stable_hash automatically, so adding it here is zero-risk for mobile).
+#         Differentiates identical laptops where audio+canvas may be the same
+#         (Apple Silicon M-series: deterministic DAC/GPU output across identical machines).
+STABLE_KEYS = {"webgl", "audio", "hw", "fonts", "canvas", "screen", "math", "wgs", "kbd"}
 
 # CGNAT: RFC 6598 shared address space used by all mobile carriers (Jio, Airtel, Verizon…)
 # If >N distinct visitors arrive from the same IP within an hour, it's CGNAT or corporate NAT.
